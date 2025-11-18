@@ -1829,6 +1829,24 @@ static int mptcp_getsockopt_zerocopy_rx(struct mptcp_sock *msk, int optname,
 }
 #endif
 
+static int mptcp_getsockopt_tcp_ulp(struct sock *sk, char __user *optval,
+				    int __user *optlen)
+{
+	int ret, len;
+
+	if (copy_from_sockptr(&len, USER_SOCKPTR(optlen), sizeof(int)))
+		return -EFAULT;
+
+	if (len < 0)
+		return -EINVAL;
+
+	lock_sock(sk);
+	ret = tcp_get_ulp(sk, USER_SOCKPTR(optval), USER_SOCKPTR(optlen),
+			  len);
+	release_sock(sk);
+	return ret;
+}
+
 static int mptcp_getsockopt_sol_tcp(struct mptcp_sock *msk, int optname,
 				    char __user *optval, int __user *optlen)
 {
@@ -1836,6 +1854,7 @@ static int mptcp_getsockopt_sol_tcp(struct mptcp_sock *msk, int optname,
 
 	switch (optname) {
 	case TCP_ULP:
+		return mptcp_getsockopt_tcp_ulp(sk, optval, optlen);
 	case TCP_CONGESTION:
 	case TCP_INFO:
 	case TCP_CC_INFO:
@@ -2196,8 +2215,11 @@ int mptcp_getsockopt(struct sock *sk, int level, int optname,
 	lock_sock(sk);
 	ssk = __mptcp_tcp_fallback(msk);
 	release_sock(sk);
-	if (ssk)
+	if (ssk) {
+		if (level == SOL_TCP && optname == TCP_ULP)
+			return mptcp_getsockopt_tcp_ulp(sk, optval, option);
 		return tcp_getsockopt(ssk, level, optname, optval, option);
+	}
 
 	if (level == SOL_SOCKET)
 		return mptcp_getsockopt_sol_socket(msk, optname,
