@@ -35,6 +35,7 @@ TEST_GEN_FILES := \
 	mptcp_sockopt \
 	mptcp_zerocopy_receive \
 	msg_zerocopy \
+	multi_chunk \
 	pm_nl_ctl \
 	restore_ipv4 \
 	restore_ipv6 \
