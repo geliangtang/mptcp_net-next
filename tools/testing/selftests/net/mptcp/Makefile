@@ -21,6 +21,7 @@ TEST_PROGS := \
 	mptcp_sockopt.sh \
 	mptcp_tls.sh \
 	mptcp_zerocopy.sh \
+	mptcp_zerocopy_1.sh \
 	msg_zerocopy.sh \
 	pm_netlink.sh \
 	simult_flows.sh \
@@ -34,6 +35,7 @@ TEST_GEN_FILES := \
 	mptcp_diag \
 	mptcp_sockopt \
 	mptcp_zerocopy_receive \
+	mptcp_zerocopy_1 \
 	msg_zerocopy \
 	multi_chunk \
 	pm_nl_ctl \
