@@ -32,7 +32,6 @@ TEST_GEN_PROGS := mptcp_errqueue
 TEST_GEN_FILES := \
 	mptcp_connect \
 	mptcp_diag \
-	mptcp_inq \
 	mptcp_sockopt \
 	mptcp_zerocopy_receive \
 	msg_zerocopy \
