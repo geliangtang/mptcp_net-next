@@ -758,6 +758,7 @@ static bool mptcp_supported_sockopt(int level, int optname)
 		case TCP_FASTOPEN_KEY:
 		case TCP_FASTOPEN_NO_COOKIE:
 		case TCP_ULP:
+		case TCP_ZEROCOPY_RECEIVE:
 			return true;
 		}
 
