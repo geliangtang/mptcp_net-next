@@ -588,3 +588,50 @@ void mptcp_eat_skb(struct sock *sk, struct sk_buff *skb)
 
 	mptcp_bpf_consume(sk, skb->len);
 }
+
+BPF_CALL_4(mptcp_sock_map_update, struct bpf_sock_ops_kern *, sops,
+	   struct bpf_map *, map, void *, key, u64, flags)
+{
+	struct sock *sk = sops->sk;
+	struct mptcp_sock *msk;
+	struct sock *parent;
+	int ret;
+
+	WARN_ON_ONCE(!rcu_read_lock_held());
+
+	if (sops->op != BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB &&
+	    sops->op != BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB &&
+	    sops->op != BPF_SOCK_OPS_TCP_LISTEN_CB)
+		return -EOPNOTSUPP;
+
+	msk = bpf_mptcp_sock_from_subflow(sk);
+	if (!msk) {
+		if (!sk || !sk_fullsock(sk) ||
+		    !READ_ONCE(sk->sk_prot)->psock_update_sk_prot)
+			return -EOPNOTSUPP;
+		return sock_map_update_common(map, *(u32 *)key, sk, flags);
+	}
+
+	parent = (struct sock *)msk;
+	/* mptcp_listen() already holds the parent socket lock. */
+	if (sops->op == BPF_SOCK_OPS_TCP_LISTEN_CB) {
+		if (sk != READ_ONCE(msk->first))
+			return -EINVAL;
+		return sock_map_update_common(map, *(u32 *)key, parent, flags);
+	}
+
+	/* The established callbacks run with only the subflow locked. */
+	if (!spin_trylock_bh(&parent->sk_lock.slock))
+		return -EBUSY;
+	if (sk != READ_ONCE(msk->first))
+		ret = -EINVAL;
+	else if (sock_owned_by_user(parent))
+		ret = -EBUSY;
+	else if (parent->sk_state != TCP_ESTABLISHED)
+		ret = -EOPNOTSUPP;
+	else
+		ret = sock_map_update_common(map, *(u32 *)key, parent, flags);
+	mptcp_data_unlock(parent);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mptcp_sock_map_update);
