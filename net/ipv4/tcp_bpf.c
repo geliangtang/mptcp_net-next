@@ -241,31 +241,16 @@ static bool is_next_msg_fin(struct sk_psock *psock)
 	return false;
 }
 
-static int tcp_bpf_recvmsg_parser(struct sock *sk,
-				  struct msghdr *msg,
-				  size_t len,
-				  int flags)
+int __tcp_bpf_recvmsg_parser(struct sk_psock *psock,
+			     struct msghdr *msg,
+			     size_t len,
+			     int flags,
+			     u32 *seq)
 {
-	int peek = flags & MSG_PEEK;
-	struct sk_psock *psock;
-	struct tcp_sock *tcp;
+	struct sock *sk = psock->sk;
 	int copied_from_self = 0;
 	int copied = 0;
-	u32 seq;
 
-	if (unlikely(flags & MSG_ERRQUEUE))
-		return inet_recv_error(sk, msg, len);
-
-	if (!len)
-		return 0;
-
-	psock = sk_psock_get(sk);
-	if (unlikely(!psock))
-		return tcp_recvmsg(sk, msg, len, flags);
-
-	lock_sock(sk);
-	tcp = tcp_sk(sk);
-	seq = tcp->copied_seq;
 	/* We may have received data on the sk_receive_queue pre-accept and
 	 * then we can not use read_skb in this context because we haven't
 	 * assigned a sk_socket yet so have no link to the ops. The work-around
@@ -274,15 +259,13 @@ static int tcp_bpf_recvmsg_parser(struct sock *sk,
 	 * of lock_sock so we avoid having multiple runners in read_skb.
 	 */
 	if (unlikely(!skb_queue_empty(&sk->sk_receive_queue))) {
-		tcp_data_ready(sk);
+		sk->sk_data_ready(sk);
 		/* This handles the ENOMEM errors if we both receive data
 		 * pre accept and are already under memory pressure. At least
 		 * let user know to retry.
 		 */
-		if (unlikely(!skb_queue_empty(&sk->sk_receive_queue))) {
-			copied = -EAGAIN;
-			goto out;
-		}
+		if (unlikely(!skb_queue_empty(&sk->sk_receive_queue)))
+			return -EAGAIN;
 	}
 
 msg_bytes_ready:
@@ -296,12 +279,11 @@ msg_bytes_ready:
 		bool is_fin = is_next_msg_fin(psock);
 
 		if (is_fin) {
-			copied = 0;
-			seq++;
-			goto out;
+			*seq += 1;
+			return 0;
 		}
 	}
-	seq += copied_from_self;
+	*seq += copied_from_self;
 	if (!copied) {
 		long timeo;
 		int data;
@@ -335,21 +317,48 @@ msg_bytes_ready:
 		data = tcp_msg_wait_data(sk, psock, timeo);
 		if (data < 0) {
 			copied = data;
-			goto unlock;
+			goto out;
 		}
 		if (data && !sk_psock_queue_empty(psock))
 			goto msg_bytes_ready;
 		copied = -EAGAIN;
 	}
 out:
-	if (!peek)
-		WRITE_ONCE(tcp->copied_seq, seq);
-	tcp_rcv_space_adjust(sk);
-	/* Data on the psock outlives the connection that it came in on */
-	if (copied > 0 && tcp_can_send_ack(sk))
-		__tcp_cleanup_rbuf(sk, copied);
+	return copied;
+}
 
-unlock:
+static int tcp_bpf_recvmsg_parser(struct sock *sk, struct msghdr *msg,
+				  size_t len, int flags)
+{
+	int peek = flags & MSG_PEEK;
+	struct sk_psock *psock;
+	struct tcp_sock *tcp;
+	int copied;
+	u32 seq;
+
+	if (unlikely(flags & MSG_ERRQUEUE))
+		return inet_recv_error(sk, msg, len);
+
+	if (!len)
+		return 0;
+
+	psock = sk_psock_get(sk);
+	if (unlikely(!psock))
+		return tcp_recvmsg(sk, msg, len, flags);
+
+	lock_sock(sk);
+	tcp = tcp_sk(sk);
+	seq = tcp->copied_seq;
+	copied = __tcp_bpf_recvmsg_parser(psock, msg, len, flags, &seq);
+	if (copied >= 0) {
+		if (!peek)
+			WRITE_ONCE(tcp->copied_seq, seq);
+		tcp_rcv_space_adjust(sk);
+		/* Data on the psock outlives the connection that it came in on */
+		if (copied > 0 && tcp_can_send_ack(sk))
+			__tcp_cleanup_rbuf(sk, copied);
+	}
+
 	release_sock(sk);
 	sk_psock_put(sk, psock);
 	return copied;
