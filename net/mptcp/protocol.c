@@ -635,7 +635,7 @@ static bool mptcp_check_fin_eof(const struct mptcp_sock *msk)
 	       (msk->first && sock_flag(msk->first, SOCK_DONE));
 }
 
-static bool mptcp_pending_eof(const struct sock *sk, u64 *seq)
+bool mptcp_pending_eof(const struct sock *sk, u64 *seq)
 {
 	const struct mptcp_sock *msk = mptcp_sk(sk);
 
