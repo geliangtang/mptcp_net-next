@@ -15,6 +15,7 @@
 #include <linux/btf_ids.h>
 #include <linux/skmsg.h>
 #include <net/bpf_sk_storage.h>
+#include <net/inet_common.h>
 #include "protocol.h"
 
 #ifdef CONFIG_BPF_JIT
@@ -363,6 +364,56 @@ static int mptcp_bpf_recvmsg(struct sock *sk, struct msghdr *msg, size_t len,
 	return __tcp_bpf_recvmsg(sk, msg, len, flags, mptcp_recvmsg);
 }
 
+static void mptcp_bpf_read_complete(struct sock *sk, u32 len)
+{
+	struct mptcp_sock *msk = mptcp_sk(sk);
+
+	msk->read_copied += len;
+	set_bit(MPTCP_WORK_READ_COMPLETE, &msk->flags);
+	mptcp_schedule_work(sk);
+}
+
+static void mptcp_bpf_consume(struct sock *sk, u32 len)
+{
+	struct mptcp_sock *msk = mptcp_sk(sk);
+
+	WRITE_ONCE(msk->bytes_consumed, msk->bytes_consumed + len);
+	WRITE_ONCE(msk->copied_seq, msk->copied_seq + len);
+	mptcp_bpf_read_complete(sk, len);
+}
+
+static int mptcp_bpf_recvmsg_parser(struct sock *sk, struct msghdr *msg,
+				    size_t len, int flags)
+{
+	int peek = flags & MSG_PEEK;
+	struct sk_psock *psock;
+	int copied;
+	u32 seq;
+
+	if (unlikely(flags & MSG_ERRQUEUE))
+		return inet_recv_error(sk, msg, len);
+
+	if (!len)
+		return 0;
+
+	psock = sk_psock_get(sk);
+	if (unlikely(!psock))
+		return mptcp_recvmsg(sk, msg, len, flags);
+
+	lock_sock(sk);
+	copied = __tcp_bpf_recvmsg_parser(psock, msg, len, flags, &seq);
+	if (!peek && copied > 0 && seq) {
+		if (READ_ONCE(psock->progs.stream_parser))
+			mptcp_bpf_read_complete(sk, seq);
+		else
+			mptcp_bpf_consume(sk, seq);
+	}
+
+	release_sock(sk);
+	sk_psock_put(sk, psock);
+	return copied;
+}
+
 static int mptcp_bpf_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
 {
 	return __tcp_bpf_sendmsg(sk, msg, size, mptcp_sendmsg);
@@ -403,8 +454,10 @@ static void mptcp_bpf_rebuild_protos(struct proto prot[MPTCP_BPF_NUM_CFGS],
 	prot[MPTCP_BPF_TX].sendmsg		= mptcp_bpf_sendmsg;
 
 	prot[MPTCP_BPF_RX]			= prot[MPTCP_BPF_BASE];
+	prot[MPTCP_BPF_RX].recvmsg		= mptcp_bpf_recvmsg_parser;
 
 	prot[MPTCP_BPF_TXRX]			= prot[MPTCP_BPF_TX];
+	prot[MPTCP_BPF_TXRX].recvmsg		= mptcp_bpf_recvmsg_parser;
 }
 
 #if IS_ENABLED(CONFIG_MPTCP_IPV6)
