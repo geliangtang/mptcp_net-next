@@ -906,8 +906,11 @@ int mptcp_established_options(struct sock *sk, struct sk_buff *skb,
 	 */
 	if (unlikely(__mptcp_check_fallback(msk) &&
 		     !mptcp_check_infinite_map(skb) &&
-		     (skb || !subflow->send_infinite_map)))
+		     (skb || !subflow->send_infinite_map))) {
+		if (skb)
+			skb_ext_del(skb, SKB_EXT_MPTCP);
 		return 0;
+	}
 
 	if (unlikely(skb && TCP_SKB_CB(skb)->tcp_flags & TCPHDR_RST)) {
 		if (mptcp_established_options_fastclose(sk, &opt_size, remaining, opts) ||
