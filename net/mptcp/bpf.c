@@ -591,3 +591,43 @@ BPF_CALL_4(mptcp_sock_map_update, struct bpf_sock_ops_kern *, sops,
 	return sock_map_update_common(map, *(u32 *)key, sk, flags);
 }
 EXPORT_SYMBOL_GPL(mptcp_sock_map_update);
+
+#if IS_ENABLED(CONFIG_BPF_STREAM_PARSER)
+int mptcp_bpf_strp_read_sock(struct strparser *strp, read_descriptor_t *desc,
+			     sk_read_actor_t recv_actor)
+{
+	struct sock *sk = strp->sk;
+	struct sk_psock *psock;
+	struct mptcp_sock *msk;
+	int copied = 0;
+	u32 seq;
+
+	msk = mptcp_sk(sk);
+	rcu_read_lock();
+	psock = sk_psock(sk);
+	if (WARN_ON_ONCE(!psock)) {
+		desc->error = -EINVAL;
+		goto out;
+	}
+
+	psock->ingress_bytes = 0;
+	seq = psock->copied_seq;
+	copied = mptcp_read_sock_noack(sk, desc, recv_actor, &seq);
+	psock->copied_seq = seq;
+	if (copied < 0)
+		goto out;
+
+	/* recv_actor may redirect skb to another socket (SK_REDIRECT) or
+	 * just put skb into ingress queue of current socket (SK_PASS).
+	 * For SK_REDIRECT, we need to ack the frame immediately but for
+	 * SK_PASS, we want to delay the ack until mptcp_bpf_recvmsg_parser().
+	 */
+	WRITE_ONCE(msk->copied_seq, seq - psock->ingress_bytes);
+	msk->read_copied += copied - psock->ingress_bytes;
+	set_bit(MPTCP_WORK_READ_COMPLETE, &msk->flags);
+	mptcp_schedule_work(sk);
+out:
+	rcu_read_unlock();
+	return copied;
+}
+#endif /* CONFIG_BPF_STREAM_PARSER */
