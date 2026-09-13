@@ -577,3 +577,14 @@ int mptcp_bpf_strp_read_sock(struct strparser *strp, read_descriptor_t *desc,
 	return copied;
 }
 #endif /* CONFIG_BPF_STREAM_PARSER */
+
+void mptcp_eat_skb(struct sock *sk, struct sk_buff *skb)
+{
+	if (!skb || !skb->len || !msk_is_mptcp(sk))
+		return;
+
+	if (skb_bpf_strparser(skb))
+		return;
+
+	mptcp_bpf_consume(sk, skb->len);
+}
