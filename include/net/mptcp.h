@@ -377,6 +377,15 @@ static inline struct mptcp_sock *bpf_mptcp_sock_from_subflow(struct sock *sk) { 
 static inline void mptcp_eat_skb(struct sock *sk, struct sk_buff *skb) { }
 #endif
 
+#ifdef CONFIG_MPTCP
+u64 mptcp_parent_net_cookie(const struct sock *sk);
+#else
+static inline u64 mptcp_parent_net_cookie(const struct sock *sk)
+{
+	return sock_net(sk)->net_cookie;
+}
+#endif
+
 #if !IS_ENABLED(CONFIG_MPTCP)
 struct mptcp_sock { };
 #endif
