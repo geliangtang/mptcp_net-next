@@ -122,6 +122,7 @@
 #define MPTCP_WORK_READ_COMPLETE 7
 #define MPTCP_ZEROCOPY_TX	8
 #define MPTCP_ZEROCOPY_RX	9
+#define MPTCP_CLOSING		10
 
 /* MPTCP socket release cb flags */
 #define MPTCP_PUSH_PENDING	1
