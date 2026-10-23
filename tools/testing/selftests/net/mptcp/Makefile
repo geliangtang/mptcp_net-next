@@ -15,6 +15,7 @@ TEST_PROGS := \
 	mptcp_connect_splice.sh \
 	mptcp_connect_zerocopy.sh \
 	mptcp_join.sh \
+	mptcp_nbd.sh \
 	mptcp_restore.sh \
 	mptcp_sockopt.sh \
 	mptcp_zerocopy.sh \
