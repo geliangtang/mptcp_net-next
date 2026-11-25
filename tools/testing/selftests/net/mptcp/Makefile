@@ -16,6 +16,7 @@ TEST_PROGS := \
 	mptcp_join.sh \
 	mptcp_restore.sh \
 	mptcp_sockopt.sh \
+	msg_zerocopy.sh \
 	pm_netlink.sh \
 	simult_flows.sh \
 	userspace_pm.sh \
@@ -26,6 +27,7 @@ TEST_GEN_FILES := \
 	mptcp_diag \
 	mptcp_inq \
 	mptcp_sockopt \
+	msg_zerocopy \
 	pm_nl_ctl \
 	restore_ipv4 \
 	restore_ipv6 \
@@ -38,7 +40,7 @@ TEST_FILES := \
 	settings \
 # end of TEST_FILES
 
-TEST_INCLUDES := ../lib.sh $(wildcard ../lib/sh/*.sh)
+TEST_INCLUDES := ../lib.sh ../msg_zerocopy.sh $(wildcard ../lib/sh/*.sh)
 
 EXTRA_CLEAN := *.pcap ksft-ftrace-*
 
@@ -89,3 +91,6 @@ $(OUTPUT)/restore_mptcp_ipv4: ../tcp_ao/restore.c $(TCP_AO_MPTCP_LIB)
 
 $(OUTPUT)/restore_mptcp_ipv6: ../tcp_ao/restore.c $(TCP_AO_MPTCP_LIB)
 	$(CC) $< -D_GNU_SOURCE $(TCP_AO_CFLAGS) -DMPTCP_TEST -DIPV6_TEST $(TCP_AO_MPTCP_LDLIBS) -o $@
+
+$(OUTPUT)/msg_zerocopy: ../msg_zerocopy.c
+	$(LINK.c) $^ $(LDLIBS) -o $@
