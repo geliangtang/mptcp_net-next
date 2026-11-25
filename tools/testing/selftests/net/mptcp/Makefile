@@ -17,6 +17,7 @@ TEST_PROGS := \
 	mptcp_join.sh \
 	mptcp_restore.sh \
 	mptcp_sockopt.sh \
+	mptcp_zerocopy.sh \
 	msg_zerocopy.sh \
 	pm_netlink.sh \
 	simult_flows.sh \
