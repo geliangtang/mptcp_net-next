@@ -120,6 +120,7 @@
 #define MPTCP_ORPHAN_COUNTED	5
 #define MPTCP_JOINED		6
 #define MPTCP_WORK_READ_COMPLETE 7
+#define MPTCP_ZEROCOPY_RX	8
 
 /* MPTCP socket release cb flags */
 #define MPTCP_PUSH_PENDING	1
@@ -1028,6 +1029,9 @@ int mptcp_setsockopt(struct sock *sk, int level, int optname,
 		     sockptr_t optval, unsigned int optlen);
 int mptcp_getsockopt(struct sock *sk, int level, int optname,
 		     char __user *optval, int __user *option);
+#ifdef CONFIG_MMU
+int mptcp_zerocopy_receive(struct sock *sk, struct tcp_zerocopy_receive *zc);
+#endif
 
 u64 __mptcp_expand_seq(u64 old_seq, u64 cur_seq);
 static inline u64 mptcp_expand_seq(u64 old_seq, u64 cur_seq, bool use_64bit)
