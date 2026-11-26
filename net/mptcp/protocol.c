@@ -8,6 +8,8 @@
 
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mm.h>
+#include <linux/mmap_lock.h>
 #include <linux/netdevice.h>
 #include <linux/sched/signal.h>
 #include <linux/atomic.h>
@@ -170,6 +172,7 @@ static bool __mptcp_try_coalesce(struct sock *sk, struct sk_buff *to,
 	if (MPTCP_SKB_CB(from)->map_seq64 != mptcp_end_dsn(to) ||
 	    (MPTCP_SKB_CB(from)->flags & MPTCP_SKB_CB_F_OFFSET) ||
 	    ((to->len + from->len) > (limit >> 3)) ||
+	    test_bit(MPTCP_ZEROCOPY_RX, &mptcp_sk(sk)->flags) ||
 	    !skb_try_coalesce(to, from, fragstolen, delta))
 		return false;
 
@@ -5477,6 +5480,276 @@ static int mptcp_read_skb(struct sock *sk, skb_read_actor_t recv_actor)
 	return copied;
 }
 
+#ifdef CONFIG_MMU
+static const struct vm_operations_struct mptcp_vm_ops = {
+};
+
+static struct vm_area_struct *find_mptcp_vma(struct mm_struct *mm, unsigned long address)
+{
+	struct vm_area_struct *vma = vma_start_read_unlocked(mm, address);
+
+	if (!vma)
+		return NULL;
+
+	if (vma->vm_ops != &mptcp_vm_ops) {
+		vma_end_read(vma);
+		return NULL;
+	}
+
+	return vma;
+}
+
+static int mptcp_mmap(struct file *file, struct socket *sock,
+		      struct vm_area_struct *vma)
+{
+	if (vma->vm_flags & (VM_WRITE | VM_EXEC))
+		return -EPERM;
+	vm_flags_clear(vma, VM_MAYWRITE | VM_MAYEXEC);
+	vm_flags_set(vma, VM_MIXEDMAP);
+	vma->vm_ops = &mptcp_vm_ops;
+	set_bit(MPTCP_ZEROCOPY_RX, &mptcp_sk(sock->sk)->flags);
+	return 0;
+}
+
+static bool mptcp_can_map_frag(const skb_frag_t *frag)
+{
+	struct page *page;
+
+	if (skb_frag_size(frag) != PAGE_SIZE || skb_frag_off(frag))
+		return false;
+	if (skb_frag_is_net_iov(frag))
+		return false;
+
+	page = skb_frag_page(frag);
+	if (PageCompound(page) || page->mapping)
+		return false;
+
+	return true;
+}
+
+static int mptcp_find_next_mappable_frag(const skb_frag_t *frag,
+					 int remaining_in_skb)
+{
+	int offset = 0;
+
+	if (likely(mptcp_can_map_frag(frag)))
+		return 0;
+
+	while (offset < remaining_in_skb && !mptcp_can_map_frag(frag)) {
+		if (unlikely(offset + skb_frag_size(frag) > remaining_in_skb))
+			return remaining_in_skb;
+		offset += skb_frag_size(frag);
+		frag++;
+	}
+	return offset;
+}
+
+static skb_frag_t *mptcp_skb_advance_to_frag(struct sk_buff *skb, u32 offset_skb,
+					     u32 *offset_frag)
+{
+	skb_frag_t *frag;
+
+	if (unlikely(offset_skb >= skb->len))
+		return NULL;
+
+	offset_skb -= skb_headlen(skb);
+	if ((int)offset_skb < 0 || skb_has_frag_list(skb))
+		return NULL;
+
+	frag = skb_shinfo(skb)->frags;
+	while (offset_skb) {
+		if (skb_frag_size(frag) > offset_skb) {
+			*offset_frag = offset_skb;
+			return frag;
+		}
+		offset_skb -= skb_frag_size(frag);
+		++frag;
+	}
+
+	*offset_frag = 0;
+	return frag;
+}
+
+#define MPTCP_ZEROCOPY_PAGE_BATCH_SIZE 32
+static int mptcp_zerocopy_vm_insert_batch(struct vm_area_struct *vma,
+					  struct page **pages,
+					  unsigned int pages_to_map,
+					  unsigned long *address,
+					  u32 *length, u32 *seq,
+					  struct tcp_zerocopy_receive *zc)
+{
+	unsigned long pages_remaining = pages_to_map;
+	unsigned int pages_mapped;
+	unsigned int bytes_mapped;
+	int err;
+
+	err = vm_insert_pages(vma, *address, pages, &pages_remaining);
+	pages_mapped = pages_to_map - (unsigned int)pages_remaining;
+	bytes_mapped = PAGE_SIZE * pages_mapped;
+	*seq += bytes_mapped;
+	*address += bytes_mapped;
+	if (likely(!err))
+		return 0;
+
+	*length -= PAGE_SIZE * (unsigned int)pages_remaining;
+	zc->recv_skip_hint += PAGE_SIZE * (unsigned int)pages_remaining;
+	return err;
+}
+
+int mptcp_zerocopy_receive(struct sock *sk, struct tcp_zerocopy_receive *zc)
+{
+	unsigned long address = (unsigned long)zc->address;
+	struct page *pages[MPTCP_ZEROCOPY_PAGE_BATCH_SIZE];
+	u32 vma_len, avail_len, total_bytes_to_map;
+	struct mptcp_sock *msk = mptcp_sk(sk);
+	u32 offset = 0, offset_frag = 0;
+	const skb_frag_t *frags = NULL;
+	unsigned int pages_to_map = 0;
+	int mappable_offset, ret = 0;
+	struct vm_area_struct *vma;
+	struct sk_buff *skb = NULL;
+	struct page *page;
+	u32 length = 0;
+	u64 fin_seq;
+	u32 seq;
+	int inq;
+
+	zc->msg_flags = 0;
+
+	if (address & (PAGE_SIZE - 1) || address != zc->address)
+		return -EINVAL;
+
+	if (sk->sk_state == TCP_LISTEN)
+		return -ENOTCONN;
+
+	seq = msk->copied_seq;
+
+	inq = mptcp_inq_hint(sk);
+	if (inq < PAGE_SIZE) {
+		zc->length = 0;
+		zc->recv_skip_hint = inq;
+		if (!inq && sock_flag(sk, SOCK_DONE))
+			return -EIO;
+		return 0;
+	}
+
+	vma = find_mptcp_vma(current->mm, address);
+	if (!vma)
+		return -EINVAL;
+
+	vma_len = min_t(unsigned long, zc->length, vma->vm_end - address);
+	avail_len = min_t(u32, vma_len, inq);
+	total_bytes_to_map = avail_len & ~(PAGE_SIZE - 1);
+
+	if (total_bytes_to_map) {
+		zap_vma_range(vma, address, total_bytes_to_map);
+		zc->length = total_bytes_to_map;
+		zc->recv_skip_hint = 0;
+	} else {
+		zc->length = avail_len;
+		zc->recv_skip_hint = avail_len;
+	}
+
+	while (length + PAGE_SIZE <= zc->length) {
+		if (zc->recv_skip_hint < PAGE_SIZE) {
+			if (skb) {
+				if (zc->recv_skip_hint > 0)
+					break;
+				skb = skb->next;
+				if (skb == (struct sk_buff *)&sk->sk_receive_queue)
+					break;
+			} else {
+				skb = skb_peek(&sk->sk_receive_queue);
+				if (!skb)
+					break;
+			}
+
+			if (unlikely(before(seq, MPTCP_SKB_CB(skb)->map_seq) ||
+				     (mptcp_pending_eof(sk, &fin_seq) &&
+				      !before64(MPTCP_SKB_CB(skb)->map_seq64,
+						fin_seq)))) {
+				seq = (u32)mptcp_end_dsn(skb);
+				msk->bytes_consumed += skb->len;
+				mptcp_eat_recv_skb(sk, skb);
+				skb = NULL;
+				continue;
+			}
+
+			offset = seq - MPTCP_SKB_CB(skb)->map_seq;
+			if (!skb_frags_readable(skb))
+				break;
+
+			zc->recv_skip_hint = skb->len - offset;
+			frags = mptcp_skb_advance_to_frag(skb, offset, &offset_frag);
+			if (!frags || offset_frag)
+				break;
+		}
+
+		mappable_offset = mptcp_find_next_mappable_frag(frags,
+								zc->recv_skip_hint);
+		if (mappable_offset) {
+			zc->recv_skip_hint = mappable_offset;
+			break;
+		}
+
+		page = skb_frag_page(frags);
+		if (WARN_ON_ONCE(!page))
+			break;
+
+		pages[pages_to_map++] = page;
+		length += PAGE_SIZE;
+		zc->recv_skip_hint -= PAGE_SIZE;
+		frags++;
+
+		if (pages_to_map == MPTCP_ZEROCOPY_PAGE_BATCH_SIZE ||
+		    zc->recv_skip_hint < PAGE_SIZE) {
+			ret = mptcp_zerocopy_vm_insert_batch(vma, pages,
+							     pages_to_map,
+							     &address, &length,
+							     &seq, zc);
+			if (ret)
+				goto out;
+			pages_to_map = 0;
+		}
+	}
+
+	if (pages_to_map) {
+		ret = mptcp_zerocopy_vm_insert_batch(vma, pages, pages_to_map,
+						     &address, &length, &seq, zc);
+		if (ret)
+			goto out;
+	}
+
+out:
+	vma_end_read(vma);
+	msk->copied_seq = seq;
+
+	if (length) {
+		msk->bytes_consumed += length;
+		mptcp_rcv_space_adjust(msk, length);
+
+		while ((skb = skb_peek(&sk->sk_receive_queue)) != NULL) {
+			offset = msk->copied_seq - MPTCP_SKB_CB(skb)->map_seq;
+			if (offset < skb->len)
+				break;
+			mptcp_eat_recv_skb(sk, skb);
+		}
+
+		mptcp_cleanup_rbuf(msk, length);
+		ret = 0;
+		if (length == zc->length)
+			zc->recv_skip_hint = 0;
+	} else {
+		if (!zc->recv_skip_hint && sock_flag(sk, SOCK_DONE))
+			ret = -EIO;
+	}
+
+	zc->length = length;
+	zc->inq = mptcp_inq_hint(sk);
+	return ret;
+}
+#endif
+
 static const struct proto_ops mptcp_stream_ops = {
 	.family		   = PF_INET,
 	.owner		   = THIS_MODULE,
@@ -5495,7 +5768,11 @@ static const struct proto_ops mptcp_stream_ops = {
 	.getsockopt	   = sock_common_getsockopt,
 	.sendmsg	   = inet_sendmsg,
 	.recvmsg	   = inet_recvmsg,
+#ifdef CONFIG_MMU
+	.mmap		   = mptcp_mmap,
+#else
 	.mmap		   = sock_no_mmap,
+#endif
 	.set_rcvlowat	   = mptcp_set_rcvlowat,
 	.read_sock	   = mptcp_read_sock,
 	.splice_read	   = mptcp_splice_read,
@@ -5626,7 +5903,11 @@ static const struct proto_ops mptcp_v6_stream_ops = {
 	.getsockopt	   = sock_common_getsockopt,
 	.sendmsg	   = inet6_sendmsg,
 	.recvmsg	   = inet6_recvmsg,
+#ifdef CONFIG_MMU
+	.mmap		   = mptcp_mmap,
+#else
 	.mmap		   = sock_no_mmap,
+#endif
 #ifdef CONFIG_COMPAT
 	.compat_ioctl	   = inet6_compat_ioctl,
 #endif
