@@ -29,6 +29,7 @@ TEST_GEN_FILES := \
 	mptcp_diag \
 	mptcp_inq \
 	mptcp_sockopt \
+	mptcp_zerocopy_receive \
 	msg_zerocopy \
 	pm_nl_ctl \
 	restore_ipv4 \

@@ -1726,6 +1726,47 @@ static int mptcp_put_int_option(struct mptcp_sock *msk, char __user *optval,
 	return 0;
 }
 
+#ifdef CONFIG_MMU
+static int mptcp_getsockopt_zerocopy_rx(struct mptcp_sock *msk, int optname,
+					char __user *optval, int __user *optlen)
+{
+	struct sock *sk = (struct sock *)msk;
+	struct tcp_zerocopy_receive zc = {};
+	sockptr_t sp_optlen = USER_SOCKPTR(optlen);
+	sockptr_t sp = USER_SOCKPTR(optval);
+	int len, err;
+
+	if (copy_from_sockptr(&len, sp_optlen, sizeof(int)))
+		return -EFAULT;
+	if (len < 0 || len < offsetofend(struct tcp_zerocopy_receive, length))
+		return -EINVAL;
+
+	if (unlikely(len > sizeof(zc))) {
+		err = check_zeroed_sockptr(sp, sizeof(zc), len - sizeof(zc));
+		if (err < 1)
+			return err == 0 ? -EINVAL : err;
+		len = sizeof(zc);
+		if (copy_to_sockptr(sp_optlen, &len, sizeof(int)))
+			return -EFAULT;
+	}
+	if (copy_from_sockptr(&zc, sp, len))
+		return -EFAULT;
+	if (zc.reserved)
+		return -EINVAL;
+
+	lock_sock(sk);
+	err = mptcp_zerocopy_receive(sk, &zc);
+	release_sock(sk);
+
+	if (!zc.err)
+		zc.err = sock_error(sk);
+
+	if (!err && copy_to_sockptr(sp, &zc, len))
+		err = -EFAULT;
+	return err;
+}
+#endif
+
 static int mptcp_getsockopt_sol_tcp(struct mptcp_sock *msk, int optname,
 				    char __user *optval, int __user *optlen)
 {
@@ -1773,6 +1814,10 @@ static int mptcp_getsockopt_sol_tcp(struct mptcp_sock *msk, int optname,
 	case TCP_MAXSEG:
 		return mptcp_getsockopt_first_sf_only(msk, SOL_TCP, optname,
 						      optval, optlen);
+#ifdef CONFIG_MMU
+	case TCP_ZEROCOPY_RECEIVE:
+		return mptcp_getsockopt_zerocopy_rx(msk, optname, optval, optlen);
+#endif
 	}
 	return -EOPNOTSUPP;
 }
