@@ -1094,16 +1094,107 @@ static void test_rr(void)
 	mptcp_bpf_rr__destroy(skel);
 }
 
-static void test_red(void)
+static void run_red(bool redundant)
 {
+	__u32 key = 0, next_key, subflow_ids[16];
 	struct mptcp_bpf_red *skel;
+	struct bpf_link *link;
+	struct netns_obj *netns;
+	int server_fd, client_fd;
+	__u64 map_seqs[16], map_offs[16], norm[16];
+	bool all_equal = true;
+	int i, count = 0;
+	int map_fd, off_fd, err;
 
-	skel = mptcp_bpf_red__open_and_load();
-	if (!ASSERT_OK_PTR(skel, "open_and_load: red"))
+	skel = mptcp_bpf_red__open();
+	if (!ASSERT_OK_PTR(skel, "open: red"))
 		return;
 
-	test_bpf_sched(skel->maps.red, "red", WITH_DATA, WITH_DATA);
+	if (!redundant)
+		skel->struct_ops.red->flags = 0;
+
+	if (!ASSERT_OK(mptcp_bpf_red__load(skel), "load: red"))
+		goto skel_destroy;
+
+	link = bpf_map__attach_struct_ops(skel->maps.red);
+	if (!ASSERT_OK_PTR(link, "attach_struct_ops"))
+		goto skel_destroy;
+
+	netns = netns_new(NS_TEST, true);
+	if (!ASSERT_OK_PTR(netns, "netns_new: red"))
+		goto link_destroy;
+
+	err = sched_init("subflow", "bpf_red");
+	if (!ASSERT_OK(err, "sched_init"))
+		goto out;
+
+	server_fd = start_mptcp_server(AF_INET, ADDR_1, PORT_1, 0);
+	if (!ASSERT_OK_FD(server_fd, "start_mptcp_server"))
+		goto out;
+
+	client_fd = connect_to_fd(server_fd, 0);
+	if (!ASSERT_OK_FD(client_fd, "connect_to_fd")) {
+		close(server_fd);
+		goto out;
+	}
+
+	usleep(300000);
+
+	if (!ASSERT_OK(send_recv_data(server_fd, client_fd, total_bytes, NULL),
+		       "send_recv_data"))
+		goto close_fds;
+
+	map_fd = bpf_map__fd(skel->maps.red_snd_nxt);
+	off_fd = bpf_map__fd(skel->maps.red_offset);
+	while (bpf_map_get_next_key(map_fd, &key, &next_key) == 0) {
+		if (count >= 16)
+			break;
+		err = bpf_map_lookup_elem(map_fd, &next_key, &map_seqs[count]);
+		if (!ASSERT_OK(err, "bpf_map_lookup_elem"))
+			goto close_fds;
+		err = bpf_map_lookup_elem(off_fd, &next_key, &map_offs[count]);
+		if (!ASSERT_OK(err, "bpf_map_lookup_elem offset"))
+			goto close_fds;
+		norm[count] = map_seqs[count] - 1 + map_offs[count];
+		subflow_ids[count] = next_key;
+		key = next_key;
+		count++;
+	}
+
+	if (!ASSERT_GE(count, 2, "red: should have at least 2 subflows"))
+		goto close_fds;
+
+	for (i = 0; i < count; i++)
+		printf("red %s: subflow %u rel_write_seq %llu offset %llu norm %llu\n",
+		       redundant ? "on" : "off", subflow_ids[i],
+		       (unsigned long long)map_seqs[i],
+		       (unsigned long long)map_offs[i],
+		       (unsigned long long)norm[i]);
+
+	for (i = 1; i < count; i++)
+		if (norm[i] != norm[0])
+			all_equal = false;
+
+	if (redundant)
+		ASSERT_TRUE(all_equal, "red on: seq equal after offset");
+	else
+		ASSERT_FALSE(all_equal, "red off: seq differ after offset");
+
+close_fds:
+	close(client_fd);
+	close(server_fd);
+out:
+	netns_free(netns);
+link_destroy:
+	bpf_link__destroy(link);
+skel_destroy:
 	mptcp_bpf_red__destroy(skel);
+}
+
+static void test_red(void)
+{
+	run_red(true);
+	run_red(false);
 }
 
 static void test_burst(void)

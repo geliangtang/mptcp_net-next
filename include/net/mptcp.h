@@ -102,6 +102,8 @@ struct mptcp_out_options {
 #define MPTCP_SCHED_MAX		128
 #define MPTCP_SCHED_BUF_MAX	(MPTCP_SCHED_NAME_MAX * MPTCP_SCHED_MAX)
 
+#define MPTCP_SCHED_FLAG_REDUNDANT	BIT(0)
+
 struct mptcp_sched_ops {
 	int (*get_send)(struct mptcp_sock *msk);
 	int (*get_retrans)(struct mptcp_sock *msk);
@@ -112,6 +114,7 @@ struct mptcp_sched_ops {
 
 	void (*init)(struct mptcp_sock *msk);
 	void (*release)(struct mptcp_sock *msk);
+	u32 flags;
 } ____cacheline_aligned_in_smp;
 
 #define MPTCP_PM_NAME_MAX	16

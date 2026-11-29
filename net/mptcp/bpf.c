@@ -127,6 +127,9 @@ static int bpf_mptcp_sched_init_member(const struct btf_type *t,
 				     sizeof(sched->name)) <= 0)
 			return -EINVAL;
 		return 1;
+	case offsetof(struct mptcp_sched_ops, flags):
+		sched->flags = usched->flags;
+		return 1;
 	}
 
 	return 0;

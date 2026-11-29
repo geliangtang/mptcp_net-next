@@ -31,6 +31,8 @@ static inline int list_is_head(const struct list_head *list,
 	     pos = list_next_entry(pos, member))
 
 /* mptcp helpers from protocol.h */
+#define MPTCP_SCHED_FLAG_REDUNDANT	(1U << 0)
+
 #define mptcp_for_each_subflow(__msk, __subflow)			\
 	list_for_each_entry(__subflow, &((__msk)->conn_list), node)
 
