@@ -15,6 +15,8 @@
 struct mptcp_info;
 struct mptcp_sock;
 struct mptcp_pm_addr_entry;
+struct proto;
+struct proto_ops;
 struct seq_file;
 struct strparser;
 
@@ -137,6 +139,13 @@ struct mptcp_pm_ops {
 } ____cacheline_aligned_in_smp;
 
 #ifdef CONFIG_MPTCP
+extern struct proto mptcp_prot;
+extern const struct proto_ops mptcp_stream_ops;
+#if IS_ENABLED(CONFIG_MPTCP_IPV6)
+extern struct proto mptcp_v6_prot;
+extern const struct proto_ops mptcp_v6_stream_ops;
+#endif
+
 void mptcp_init(void);
 
 static inline bool sk_is_mptcp(const struct sock *sk)
