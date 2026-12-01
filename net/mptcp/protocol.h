@@ -120,7 +120,8 @@
 #define MPTCP_ORPHAN_COUNTED	5
 #define MPTCP_JOINED		6
 #define MPTCP_WORK_READ_COMPLETE 7
-#define MPTCP_ZEROCOPY_RX	8
+#define MPTCP_ZEROCOPY_TX	8
+#define MPTCP_ZEROCOPY_RX	9
 
 /* MPTCP socket release cb flags */
 #define MPTCP_PUSH_PENDING	1
@@ -852,6 +853,7 @@ void __mptcp_inherit_cgrp_data(struct sock *sk, struct sock *ssk);
 int mptcp_is_enabled(const struct net *net);
 unsigned int mptcp_get_add_addr_timeout(const struct net *net);
 int mptcp_is_checksum_enabled(const struct net *net);
+int mptcp_is_zerocopy_tx_enabled(const struct net *net);
 int mptcp_allow_join_id0(const struct net *net);
 unsigned int mptcp_stale_loss_cnt(const struct net *net);
 unsigned int mptcp_close_timeout(const struct sock *sk);

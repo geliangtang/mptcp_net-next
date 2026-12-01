@@ -1275,16 +1275,19 @@ static void dfrag_uncharge(struct sock *sk, int len)
 static void dfrag_clear(struct sock *sk, struct mptcp_data_frag *dfrag)
 {
 	int len = (dfrag->ubuf ? PAGE_SIZE : dfrag->data_len) + dfrag->overhead;
+	struct page *page = dfrag->page;
+	bool frag_in_page;
+
+	frag_in_page = (void *)dfrag >= page_to_virt(page) &&
+		       (void *)dfrag < page_to_virt(page) + page_size(page);
 
 	list_del(&dfrag->list);
 	dfrag_uncharge(sk, len);
-	if (dfrag->ubuf) {
+	if (dfrag->ubuf)
 		net_zcopy_put(dfrag->ubuf);
-		put_page(dfrag->page);
+	put_page(page);
+	if (!frag_in_page)
 		kfree(dfrag);
-		return;
-	}
-	put_page(dfrag->page);
 }
 
 /* called under both the msk socket lock and the data lock */
@@ -1380,6 +1383,27 @@ static void mptcp_enter_memory_pressure(struct sock *sk)
  */
 static bool mptcp_page_frag_refill(struct sock *sk, struct page_frag *pfrag)
 {
+	if (test_bit(MPTCP_ZEROCOPY_TX, &mptcp_sk(sk)->flags)) {
+		if (pfrag->page) {
+			if (pfrag->size - pfrag->offset > 0)
+				return true;
+			if (page_ref_count(pfrag->page) == 1) {
+				pfrag->offset = 0;
+				return true;
+			}
+			put_page(pfrag->page);
+		}
+
+		pfrag->page = alloc_page(sk->sk_allocation);
+		if (unlikely(!pfrag->page)) {
+			mptcp_enter_memory_pressure(sk);
+			return false;
+		}
+		pfrag->offset = 0;
+		pfrag->size = PAGE_SIZE;
+		return true;
+	}
+
 	if (likely(skb_page_frag_refill(32U + sizeof(struct mptcp_data_frag),
 					pfrag, sk->sk_allocation)))
 		return true;
@@ -1391,15 +1415,25 @@ static bool mptcp_page_frag_refill(struct sock *sk, struct page_frag *pfrag)
 static struct mptcp_data_frag *
 mptcp_carve_data_frag(const struct mptcp_sock *msk, struct page_frag *pfrag)
 {
-	int orig_offset = pfrag->offset;
-	int offset = ALIGN(orig_offset, sizeof(long));
 	struct mptcp_data_frag *dfrag;
+	int orig_offset, offset;
 
-	dfrag = (struct mptcp_data_frag *)(page_to_virt(pfrag->page) + offset);
+	if (test_bit(MPTCP_ZEROCOPY_TX, &msk->flags)) {
+		dfrag = kmalloc(sizeof(*dfrag), GFP_ATOMIC | __GFP_NOWARN);
+		if (unlikely(!dfrag))
+			return NULL;
+		dfrag->overhead = sizeof(struct mptcp_data_frag);
+		dfrag->offset = pfrag->offset;
+	} else {
+		orig_offset = pfrag->offset;
+		offset = ALIGN(orig_offset, sizeof(long));
+		dfrag = (struct mptcp_data_frag *)(page_to_virt(pfrag->page) + offset);
+		dfrag->overhead = offset - orig_offset + sizeof(struct mptcp_data_frag);
+		dfrag->offset = offset + sizeof(struct mptcp_data_frag);
+	}
+
 	dfrag->data_len = 0;
 	dfrag->data_seq = msk->write_seq;
-	dfrag->overhead = offset - orig_offset + sizeof(struct mptcp_data_frag);
-	dfrag->offset = offset + sizeof(struct mptcp_data_frag);
 	dfrag->already_sent = 0;
 	dfrag->page = pfrag->page;
 	dfrag->eor = 0;
@@ -2429,6 +2463,8 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 				goto wait_for_memory;
 
 			dfrag = mptcp_carve_data_frag(msk, pfrag);
+			if (unlikely(!dfrag))
+				goto wait_for_memory;
 			frag_truesize = dfrag->overhead;
 		}
 
@@ -2455,7 +2491,10 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 		copied += psize;
 		dfrag->data_len += psize;
 		frag_truesize += psize;
-		pfrag->offset += frag_truesize;
+		if (test_bit(MPTCP_ZEROCOPY_TX, &msk->flags))
+			pfrag->offset += psize;
+		else
+			pfrag->offset += frag_truesize;
 		WRITE_ONCE(msk->write_seq, msk->write_seq + psize);
 
 		/* charge data on mptcp pending queue to the msk socket
@@ -3770,6 +3809,8 @@ static void __mptcp_init_sock(struct sock *sk)
 	inet_csk(sk)->icsk_sync_mss = mptcp_sync_mss;
 	WRITE_ONCE(msk->csum_enabled, mptcp_is_checksum_enabled(sock_net(sk)));
 	WRITE_ONCE(msk->dsn64, mptcp_dsn64(sock_net(sk)));
+	assign_bit(MPTCP_ZEROCOPY_TX, &msk->flags,
+		   mptcp_is_zerocopy_tx_enabled(sock_net(sk)));
 	msk->allow_infinite_fallback = true;
 	msk->allow_subflows = true;
 	msk->recovery = false;
@@ -4237,6 +4278,8 @@ static int mptcp_disconnect(struct sock *sk, int flags)
 	WRITE_ONCE(msk->use_64bit_ack, false);
 	WRITE_ONCE(msk->csum_enabled, mptcp_is_checksum_enabled(sock_net(sk)));
 	WRITE_ONCE(msk->dsn64, mptcp_dsn64(sock_net(sk)));
+	assign_bit(MPTCP_ZEROCOPY_TX, &msk->flags,
+		   mptcp_is_zerocopy_tx_enabled(sock_net(sk)));
 	mptcp_pm_data_reset(msk);
 	mptcp_ca_reset(sk);
 	msk->bytes_consumed = 0;
