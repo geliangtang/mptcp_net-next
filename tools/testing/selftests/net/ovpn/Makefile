@@ -39,6 +39,8 @@ TEST_PROGS := \
 	test-float.sh \
 	test-large-mtu.sh \
 	test-mark.sh \
+	test-mptcp-failover.sh \
+	test-mptcp.sh \
 	test-symmetric-id-float.sh \
 	test-symmetric-id-tcp.sh \
 	test-symmetric-id.sh \

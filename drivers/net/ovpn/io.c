@@ -284,6 +284,7 @@ void ovpn_encrypt_post(void *data, int ret)
 		ovpn_udp_send_skb(peer, sock->sk, skb);
 		break;
 	case IPPROTO_TCP:
+	case IPPROTO_MPTCP:
 		ovpn_tcp_send_skb(peer, sock->sk, skb);
 		break;
 	default:

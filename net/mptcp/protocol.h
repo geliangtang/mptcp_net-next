@@ -1475,7 +1475,6 @@ mptcp_token_join_cookie_init_state(struct mptcp_subflow_request_sock *subflow_re
 static inline void mptcp_join_cookie_init(void) {}
 #endif
 
-extern struct proto mptcp_prot;
 int mptcp_recvmsg(struct sock *sk, struct msghdr *msg, size_t len, int flags);
 int mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len);
 int mptcp_ioctl(struct sock *sk, int cmd, int *karg);

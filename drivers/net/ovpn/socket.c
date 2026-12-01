@@ -26,7 +26,7 @@ static void ovpn_socket_release_kref(struct kref *kref)
 
 	if (sock->sk->sk_protocol == IPPROTO_UDP)
 		ovpn_udp_socket_detach(sock);
-	else if (sock->sk->sk_protocol == IPPROTO_TCP)
+	else if (ovpn_sk_is_tcp(sock->sk))
 		ovpn_tcp_socket_detach(sock);
 }
 
@@ -93,7 +93,7 @@ void ovpn_socket_release(struct ovpn_peer *peer)
 	if (released) {
 		if (sock->sk->sk_protocol == IPPROTO_UDP) {
 			netdev_put(sock->ovpn->dev, &sock->dev_tracker);
-		} else if (sock->sk->sk_protocol == IPPROTO_TCP) {
+		} else if (ovpn_sk_is_tcp(sock->sk)) {
 			/* wait for TCP jobs to terminate */
 			ovpn_tcp_socket_wait_finish(sock);
 			ovpn_peer_put(sock->peer);
@@ -118,7 +118,7 @@ static int ovpn_socket_attach(struct ovpn_socket *ovpn_sock,
 {
 	if (sock->sk->sk_protocol == IPPROTO_UDP)
 		return ovpn_udp_socket_attach(ovpn_sock, sock, peer->ovpn);
-	else if (sock->sk->sk_protocol == IPPROTO_TCP)
+	else if (ovpn_sk_is_tcp(sock->sk))
 		return ovpn_tcp_socket_attach(ovpn_sock, peer);
 
 	return -EOPNOTSUPP;
@@ -142,7 +142,7 @@ struct ovpn_socket *ovpn_socket_new(struct socket *sock, struct ovpn_peer *peer)
 	/* a TCP socket can only be owned by a single peer, therefore there
 	 * can't be any other user
 	 */
-	if (sk->sk_protocol == IPPROTO_TCP && sk->sk_user_data) {
+	if (ovpn_sk_is_tcp(sk) && sk->sk_user_data) {
 		ovpn_sock = ERR_PTR(-EBUSY);
 		goto sock_release;
 	}
@@ -212,7 +212,7 @@ struct ovpn_socket *ovpn_socket_new(struct socket *sock, struct ovpn_peer *peer)
 	/* TCP sockets are per-peer, therefore they are linked to their unique
 	 * peer
 	 */
-	if (sk->sk_protocol == IPPROTO_TCP) {
+	if (ovpn_sk_is_tcp(sk)) {
 		INIT_WORK(&ovpn_sock->tcp_tx_work, ovpn_tcp_tx_work);
 		ovpn_sock->peer = peer;
 		ovpn_peer_hold(peer);
@@ -237,7 +237,7 @@ struct ovpn_socket *ovpn_socket_new(struct socket *sock, struct ovpn_peer *peer)
 
 	ret = ovpn_socket_attach(ovpn_sock, sock, peer);
 	if (ret < 0) {
-		if (sk->sk_protocol == IPPROTO_TCP)
+		if (ovpn_sk_is_tcp(sk))
 			ovpn_peer_put(peer);
 		else if (sk->sk_protocol == IPPROTO_UDP)
 			netdev_put(peer->ovpn->dev, &ovpn_sock->dev_tracker);
