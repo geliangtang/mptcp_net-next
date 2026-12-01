@@ -5048,26 +5048,22 @@ static __poll_t mptcp_poll(struct file *file, struct socket *sock,
 	return mask;
 }
 
-static struct sk_buff *mptcp_recv_skb(struct sock *sk, u32 *off)
+static struct sk_buff *__mptcp_recv_skb(struct sock *sk, u32 *seq, u32 *off)
 {
 	struct mptcp_sock *msk = mptcp_sk(sk);
 	struct sk_buff *skb;
 	u32 offset;
 
-	if (sock_owned_by_user(sk) && !list_empty(&msk->backlog_list))
-		mptcp_move_skbs(sk);
-
 	while ((skb = skb_peek(&sk->sk_receive_queue)) != NULL) {
-		if (unlikely(before(msk->copied_seq,
-				    MPTCP_SKB_CB(skb)->map_seq))) {
-			msk->copied_seq = (u32)mptcp_end_seq(skb);
+		if (unlikely(before(*seq, MPTCP_SKB_CB(skb)->map_seq))) {
+			*seq = (u32)mptcp_end_seq(skb);
 			msk->bytes_consumed += MPTCP_SKB_CB(skb)->end_seq -
 					       MPTCP_SKB_CB(skb)->map_seq;
 			mptcp_eat_recv_skb(sk, skb);
 			continue;
 		}
 
-		offset = msk->copied_seq - MPTCP_SKB_CB(skb)->map_seq;
+		offset = *seq - MPTCP_SKB_CB(skb)->map_seq;
 		if (offset < skb->len) {
 			*off = offset;
 			return skb;
@@ -5077,13 +5073,23 @@ static struct sk_buff *mptcp_recv_skb(struct sock *sk, u32 *off)
 	return NULL;
 }
 
+static struct sk_buff *mptcp_recv_skb(struct sock *sk, u32 *off)
+{
+	struct mptcp_sock *msk = mptcp_sk(sk);
+
+	if (sock_owned_by_user(sk) && !list_empty(&msk->backlog_list))
+		mptcp_move_skbs(sk);
+
+	return __mptcp_recv_skb(sk, &msk->copied_seq, off);
+}
+
 /*
  * Note:
  *	- It is assumed that the socket was locked by the caller.
  *	- Can be invoked in BH scope.
  */
 static int __mptcp_read_sock(struct sock *sk, read_descriptor_t *desc,
-			     sk_read_actor_t recv_actor, bool noack)
+			     sk_read_actor_t recv_actor, bool noack, u32 *seq)
 {
 	struct mptcp_sock *msk = mptcp_sk(sk);
 	struct sk_buff *skb;
@@ -5094,7 +5100,7 @@ static int __mptcp_read_sock(struct sock *sk, read_descriptor_t *desc,
 
 	if (sk->sk_state == TCP_LISTEN)
 		return -ENOTCONN;
-	while ((skb = mptcp_recv_skb(sk, &offset)) != NULL) {
+	while ((skb = __mptcp_recv_skb(sk, seq, &offset)) != NULL) {
 		u32 data_len = skb->len - offset;
 		int count;
 		u32 size;
@@ -5110,7 +5116,7 @@ static int __mptcp_read_sock(struct sock *sk, read_descriptor_t *desc,
 		copied += count;
 
 		msk->bytes_consumed += count;
-		msk->copied_seq += count;
+		*seq += count;
 		if (count < data_len)
 			break;
 
@@ -5142,7 +5148,8 @@ out:
 static int mptcp_read_sock(struct sock *sk, read_descriptor_t *desc,
 			   sk_read_actor_t recv_actor)
 {
-	return __mptcp_read_sock(sk, desc, recv_actor, false);
+	return __mptcp_read_sock(sk, desc, recv_actor, false,
+				 &mptcp_sk(sk)->copied_seq);
 }
 
 static int __mptcp_splice_read(struct sock *sk, struct tcp_splice_state *tss)
