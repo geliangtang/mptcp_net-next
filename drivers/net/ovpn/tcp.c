@@ -32,6 +32,14 @@ static struct proto ovpn_tcp_prot __ro_after_init;
 static struct proto_ops ovpn_tcp_ops __ro_after_init;
 static struct proto ovpn_tcp6_prot __ro_after_init;
 static struct proto_ops ovpn_tcp6_ops __ro_after_init;
+#if IS_ENABLED(CONFIG_MPTCP)
+static struct proto ovpn_mptcp_prot __ro_after_init;
+static struct proto_ops ovpn_mptcp_ops __ro_after_init;
+#if IS_ENABLED(CONFIG_MPTCP_IPV6)
+static struct proto ovpn_mptcp6_prot __ro_after_init;
+static struct proto_ops ovpn_mptcp6_ops __ro_after_init;
+#endif
+#endif
 
 static int ovpn_tcp_parse(struct strparser *strp, struct sk_buff *skb)
 {
@@ -313,15 +321,34 @@ out:
 	peer->tcp.tx_in_progress = false;
 }
 
+static void ovpn_tcp_send_sock_skb(struct ovpn_peer *peer, struct sock *sk,
+				   struct sk_buff *skb);
+
 void ovpn_tcp_tx_work(struct work_struct *work)
 {
+	struct sk_buff_head queue;
 	struct ovpn_socket *sock;
+	struct sk_buff *skb;
 
 	sock = container_of(work, struct ovpn_socket, tcp_tx_work);
 
 	lock_sock(sock->sk);
-	if (sock->peer)
-		ovpn_tcp_send_sock(sock->peer, sock->sk);
+	if (sock->peer) {
+		if (sock->sk->sk_protocol == IPPROTO_MPTCP) {
+			__skb_queue_head_init(&queue);
+			spin_lock_bh(&sock->sk->sk_lock.slock);
+			skb_queue_splice_init(&sock->peer->tcp.out_queue,
+					      &queue);
+			spin_unlock_bh(&sock->sk->sk_lock.slock);
+
+			while ((skb = __skb_dequeue(&queue)))
+				ovpn_tcp_send_sock_skb(sock->peer, sock->sk,
+						       skb);
+			ovpn_tcp_send_sock(sock->peer, sock->sk);
+		} else {
+			ovpn_tcp_send_sock(sock->peer, sock->sk);
+		}
+	}
 	release_sock(sock->sk);
 }
 
@@ -346,12 +373,14 @@ static void ovpn_tcp_send_sock_skb(struct ovpn_peer *peer, struct sock *sk,
 void ovpn_tcp_send_skb(struct ovpn_peer *peer, struct sock *sk,
 		       struct sk_buff *skb)
 {
+	bool mptcp = sk->sk_protocol == IPPROTO_MPTCP;
+	struct ovpn_socket *sock;
 	u16 len = skb->len;
 
 	*(__be16 *)__skb_push(skb, sizeof(u16)) = htons(len);
 
 	spin_lock_nested(&sk->sk_lock.slock, OVPN_TCP_DEPTH_NESTING);
-	if (sock_owned_by_user(sk)) {
+	if (mptcp || sock_owned_by_user(sk)) {
 		if (skb_queue_len(&peer->tcp.out_queue) >=
 		    READ_ONCE(net_hotdata.max_backlog)) {
 			ovpn_dev_dstats_tx_dropped(peer->ovpn->dev);
@@ -364,6 +393,12 @@ void ovpn_tcp_send_skb(struct ovpn_peer *peer, struct sock *sk,
 	}
 unlock:
 	spin_unlock(&sk->sk_lock.slock);
+
+	if (mptcp) {
+		sock = rcu_dereference_sk_user_data(sk);
+		if (sock)
+			queue_work(ovpn_wq, &sock->tcp_tx_work);
+	}
 }
 
 static void ovpn_tcp_release(struct sock *sk)
@@ -391,11 +426,16 @@ static void ovpn_tcp_release(struct sock *sk)
 	}
 	rcu_read_unlock();
 
-	__skb_queue_head_init(&queue);
-	skb_queue_splice_init(&peer->tcp.out_queue, &queue);
+	if (sk->sk_protocol == IPPROTO_MPTCP) {
+		if (!skb_queue_empty(&peer->tcp.out_queue))
+			queue_work(ovpn_wq, &sock->tcp_tx_work);
+	} else {
+		__skb_queue_head_init(&queue);
+		skb_queue_splice_init(&peer->tcp.out_queue, &queue);
 
-	while ((skb = __skb_dequeue(&queue)))
-		ovpn_tcp_send_sock_skb(peer, sk, skb);
+		while ((skb = __skb_dequeue(&queue)))
+			ovpn_tcp_send_sock_skb(peer, sk, skb);
+	}
 
 	peer->tcp.sk_cb.prot->release_cb(sk);
 	ovpn_peer_put(peer);
@@ -514,6 +554,8 @@ int ovpn_tcp_socket_attach(struct ovpn_socket *ovpn_sock,
 		.rcv_msg = ovpn_tcp_rcv,
 		.parse_msg = ovpn_tcp_parse,
 	};
+	struct proto_ops *ops;
+	struct proto *prot;
 	int ret;
 
 	/* make sure no pre-existing encapsulation handler exists */
@@ -555,12 +597,29 @@ int ovpn_tcp_socket_attach(struct ovpn_socket *ovpn_sock,
 	ovpn_sock->sk->sk_write_space = ovpn_tcp_write_space;
 
 	if (ovpn_sock->sk->sk_family == AF_INET) {
-		ovpn_sock->sk->sk_prot = &ovpn_tcp_prot;
-		ovpn_sock->sk->sk_socket->ops = &ovpn_tcp_ops;
+		prot = &ovpn_tcp_prot;
+		ops = &ovpn_tcp_ops;
 	} else {
-		ovpn_sock->sk->sk_prot = &ovpn_tcp6_prot;
-		ovpn_sock->sk->sk_socket->ops = &ovpn_tcp6_ops;
+		prot = &ovpn_tcp6_prot;
+		ops = &ovpn_tcp6_ops;
 	}
+
+#if IS_ENABLED(CONFIG_MPTCP)
+	if (ovpn_sock->sk->sk_protocol == IPPROTO_MPTCP) {
+		if (ovpn_sock->sk->sk_family == AF_INET) {
+			prot = &ovpn_mptcp_prot;
+			ops = &ovpn_mptcp_ops;
+#if IS_ENABLED(CONFIG_MPTCP_IPV6)
+		} else {
+			prot = &ovpn_mptcp6_prot;
+			ops = &ovpn_mptcp6_ops;
+#endif
+		}
+	}
+#endif
+
+	ovpn_sock->sk->sk_prot = prot;
+	ovpn_sock->sk->sk_socket->ops = ops;
 
 	/* avoid using task_frag */
 	ovpn_sock->sk->sk_allocation = GFP_ATOMIC;
@@ -657,5 +716,15 @@ void __init ovpn_tcp_init(void)
 #if IS_ENABLED(CONFIG_IPV6)
 	ovpn_tcp_build_protos(&ovpn_tcp6_prot, &ovpn_tcp6_ops, &tcpv6_prot,
 			      &inet6_stream_ops);
+#endif
+
+#if IS_ENABLED(CONFIG_MPTCP)
+	ovpn_tcp_build_protos(&ovpn_mptcp_prot, &ovpn_mptcp_ops, &mptcp_prot,
+			      &mptcp_stream_ops);
+
+#if IS_ENABLED(CONFIG_MPTCP_IPV6)
+	ovpn_tcp_build_protos(&ovpn_mptcp6_prot, &ovpn_mptcp6_ops,
+			      &mptcp_v6_prot, &mptcp_v6_stream_ops);
+#endif
 #endif
 }

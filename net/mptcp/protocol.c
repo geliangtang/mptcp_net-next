@@ -5162,6 +5162,7 @@ struct proto mptcp_prot = {
 	.set_memalloc	= mptcp_set_memalloc,
 	.splice_eof	= mptcp_splice_eof,
 };
+EXPORT_SYMBOL_GPL(mptcp_prot);
 
 static int mptcp_bind(struct socket *sock, struct sockaddr_unsized *uaddr, int addr_len)
 {
@@ -6055,7 +6056,7 @@ struct sk_buff *mptcp_drain_pre_tls_data(struct sock *sk)
 }
 EXPORT_SYMBOL_GPL(mptcp_drain_pre_tls_data);
 
-static const struct proto_ops mptcp_stream_ops = {
+const struct proto_ops mptcp_stream_ops = {
 	.family		   = PF_INET,
 	.owner		   = THIS_MODULE,
 	.release	   = inet_release,
@@ -6086,6 +6087,7 @@ static const struct proto_ops mptcp_stream_ops = {
 	.read_skb	   = mptcp_read_skb,
 	.splice_eof	   = inet_splice_eof,
 };
+EXPORT_SYMBOL_GPL(mptcp_stream_ops);
 
 static struct inet_protosw mptcp_protosw = {
 	.type		= SOCK_STREAM,
@@ -6191,7 +6193,7 @@ void __init mptcp_proto_init(void)
 }
 
 #if IS_ENABLED(CONFIG_MPTCP_IPV6)
-static const struct proto_ops mptcp_v6_stream_ops = {
+const struct proto_ops mptcp_v6_stream_ops = {
 	.family		   = PF_INET6,
 	.owner		   = THIS_MODULE,
 	.release	   = inet6_release,
@@ -6225,8 +6227,10 @@ static const struct proto_ops mptcp_v6_stream_ops = {
 	.read_skb	   = mptcp_read_skb,
 	.splice_eof	   = inet_splice_eof,
 };
+EXPORT_SYMBOL_GPL(mptcp_v6_stream_ops);
 
-static struct proto mptcp_v6_prot;
+struct proto mptcp_v6_prot;
+EXPORT_SYMBOL_GPL(mptcp_v6_prot);
 
 static struct inet_protosw mptcp_v6_protosw = {
 	.type		= SOCK_STREAM,

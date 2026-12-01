@@ -12,6 +12,7 @@
 
 #include <linux/net.h>
 #include <linux/kref.h>
+#include <linux/in.h>
 #include <net/sock.h>
 
 struct ovpn_priv;
@@ -39,6 +40,12 @@ struct ovpn_socket {
 	struct kref refcount;
 	struct work_struct tcp_tx_work;
 };
+
+static inline bool ovpn_sk_is_tcp(const struct sock *sk)
+{
+	return sk->sk_protocol == IPPROTO_TCP ||
+	       sk->sk_protocol == IPPROTO_MPTCP;
+}
 
 struct ovpn_socket *ovpn_socket_new(struct socket *sock,
 				    struct ovpn_peer *peer);

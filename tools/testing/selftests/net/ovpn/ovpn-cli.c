@@ -37,6 +37,10 @@
 
 #include "kselftest.h"
 
+#ifndef IPPROTO_MPTCP
+#define IPPROTO_MPTCP 262
+#endif
+
 /* defines to make checkpatch happy */
 #define strscpy strncpy
 
@@ -499,6 +503,13 @@ static int ovpn_tcp_nodelay(int socket)
 	return ret;
 }
 
+static bool ovpn_mptcp_wanted(void)
+{
+	const char *env = getenv("OVPN_MPTCP");
+
+	return env && !strcmp(env, "1");
+}
+
 static int ovpn_socket(struct ovpn_ctx *ctx, sa_family_t family, int proto)
 {
 	struct sockaddr_storage local_sock = { 0 };
@@ -509,12 +520,12 @@ static int ovpn_socket(struct ovpn_ctx *ctx, sa_family_t family, int proto)
 
 	if (proto == IPPROTO_UDP)
 		sock_type = SOCK_DGRAM;
-	else if (proto == IPPROTO_TCP)
+	else if (proto == IPPROTO_TCP || proto == IPPROTO_MPTCP)
 		sock_type = SOCK_STREAM;
 	else
 		return -EINVAL;
 
-	s = socket(family, sock_type, 0);
+	s = socket(family, sock_type, proto == IPPROTO_MPTCP ? proto : 0);
 	if (s < 0) {
 		perror("cannot create socket");
 		return -1;
@@ -596,7 +607,8 @@ static int ovpn_listen(struct ovpn_ctx *ctx, sa_family_t family)
 {
 	int ret;
 
-	ret = ovpn_socket(ctx, family, IPPROTO_TCP);
+	ret = ovpn_socket(ctx, family,
+			  ovpn_mptcp_wanted() ? IPPROTO_MPTCP : IPPROTO_TCP);
 	if (ret < 0)
 		return ret;
 
@@ -652,7 +664,8 @@ static int ovpn_connect(struct ovpn_ctx *ovpn)
 	socklen_t socklen;
 	int s, ret;
 
-	s = socket(ovpn->remote.in4.sin_family, SOCK_STREAM, 0);
+	s = socket(ovpn->remote.in4.sin_family, SOCK_STREAM,
+		   ovpn_mptcp_wanted() ? IPPROTO_MPTCP : 0);
 	if (s < 0) {
 		perror("cannot create socket");
 		return -1;
