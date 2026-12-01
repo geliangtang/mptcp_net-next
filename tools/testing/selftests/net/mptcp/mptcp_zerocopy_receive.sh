@@ -31,6 +31,8 @@ init()
 	ip -net "$ns2" link set veth1 up
 	ip -net "$ns2" route add default via 10.0.1.1
 
+	ip netns exec "$ns2" sysctl -q net.mptcp.zerocopy_tx=1
+
 	mptcp_lib_pm_nl_set_limits "$ns1" "$max" "$max"
 	mptcp_lib_pm_nl_set_limits "$ns2" "$max" "$max"
 
