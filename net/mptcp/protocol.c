@@ -1329,6 +1329,7 @@ mptcp_carve_data_frag(const struct mptcp_sock *msk, struct page_frag *pfrag,
 }
 
 struct mptcp_sendmsg_info {
+	u64 app_limited;
 	int mss_now;
 	int size_goal;
 	u16 limit;
@@ -1815,6 +1816,11 @@ static int __subflow_push_pending(struct sock *sk, struct sock *ssk,
 	struct mptcp_data_frag *dfrag;
 	int len, copied = 0, err = 0;
 
+	/* Skip sample if TCP processed traffic while sendmsg copied data. */
+	if (info->app_limited > tcp_sk(ssk)->tcp_clock_cache &&
+	    mptcp_send_head(sk))
+		tcp_rate_check_app_limited(ssk);
+
 	while ((dfrag = mptcp_send_head(sk))) {
 		info->sent = dfrag->already_sent;
 		info->limit = dfrag->data_len;
@@ -1852,12 +1858,13 @@ out:
 	return err;
 }
 
-void __mptcp_push_pending(struct sock *sk, unsigned int flags)
+void __mptcp_push_pending(struct sock *sk, unsigned int flags, u64 app_limited)
 {
 	struct sock *prev_ssk = NULL, *ssk = NULL;
 	struct mptcp_sock *msk = mptcp_sk(sk);
 	struct mptcp_sendmsg_info info = {
-				.flags = flags,
+		.flags = flags,
+		.app_limited = app_limited,
 	};
 	bool copied = false;
 	int push_count = 1;
@@ -1904,6 +1911,8 @@ void __mptcp_push_pending(struct sock *sk, unsigned int flags)
 				copied = true;
 			}
 		}
+		/* Later bursts already have data waiting at the MPTCP level. */
+		info.app_limited = 0;
 	}
 
 	/* at this point we held the socket lock for the last subflow we used */
@@ -2112,10 +2121,30 @@ static void mptcp_rps_record_subflows(const struct mptcp_sock *msk)
 	}
 }
 
+static bool mptcp_rate_check_app_limited(struct sock *sk)
+{
+	struct mptcp_sock *msk = mptcp_sk(sk);
+	bool app_limited;
+
+	if (msk->write_seq != msk->snd_nxt || mptcp_send_head(sk) ||
+	    test_bit(MPTCP_WORK_RTX, &msk->flags))
+		return false;
+
+	mptcp_data_lock(sk);
+	app_limited = !test_bit(MPTCP_RETRANSMIT, &msk->cb_flags) &&
+		      !(msk->recovery &&
+			before64(msk->snd_una, msk->recovery_snd_nxt)) &&
+		      (__mptcp_check_fallback(msk) ||
+		       after64(mptcp_wnd_end(msk), msk->snd_nxt));
+	mptcp_data_unlock(sk);
+	return app_limited;
+}
+
 static int mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 {
 	struct mptcp_sock *msk = mptcp_sk(sk);
 	struct page_frag *pfrag;
+	u64 app_limited = 0;
 	size_t copied = 0;
 	int ret = 0;
 	long timeo;
@@ -2152,6 +2181,10 @@ static int mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 	if (unlikely(READ_ONCE(sk->sk_err) || (sk->sk_shutdown & SEND_SHUTDOWN)))
 		goto do_error;
 
+	/* is sending application-limited? */
+	if (msg_data_left(msg) && mptcp_rate_check_app_limited(sk))
+		app_limited = tcp_clock_ns();
+
 	pfrag = sk_page_frag(sk);
 
 	while (msg_data_left(msg)) {
@@ -2160,6 +2193,7 @@ static int mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 		bool dfrag_collapsed;
 		size_t psize, offset;
 		u32 copy_limit;
+		u64 write_seq;
 
 		/* ensure fitting the notsent_lowat() constraint */
 		copy_limit = mptcp_send_limit(sk);
@@ -2223,10 +2257,16 @@ static int mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 
 wait_for_memory:
 		sk_set_nospace(sk);
-		__mptcp_push_pending(sk, msg->msg_flags);
+		__mptcp_push_pending(sk, msg->msg_flags, app_limited);
+		if (copied)
+			app_limited = 0;
+		write_seq = msk->write_seq;
 		ret = sk_stream_wait_memory(sk, &timeo);
 		if (ret)
 			goto do_error;
+		if (app_limited && (msk->write_seq != write_seq ||
+				    !mptcp_rate_check_app_limited(sk)))
+			app_limited = 0;
 	}
 
 	if (copied) {
@@ -2237,7 +2277,7 @@ wait_for_memory:
 			if (dfrag)
 				dfrag->eor = 1;
 		}
-		__mptcp_push_pending(sk, msg->msg_flags);
+		__mptcp_push_pending(sk, msg->msg_flags, app_limited);
 	}
 
 out:
@@ -2246,7 +2286,7 @@ out:
 
 do_error:
 	if (copied) {
-		__mptcp_push_pending(sk, msg->msg_flags);
+		__mptcp_push_pending(sk, msg->msg_flags, app_limited);
 		goto out;
 	}
 
@@ -2863,7 +2903,7 @@ out_release:
 out:
 	__mptcp_sync_sndbuf(sk);
 	if (need_push)
-		__mptcp_push_pending(sk, 0);
+		__mptcp_push_pending(sk, 0, 0);
 
 	/* Catch every 'all subflows closed' scenario, including peers silently
 	 * closing them, e.g. due to timeout.
@@ -3400,7 +3440,7 @@ static void mptcp_worker(struct work_struct *work)
 
 	if (mptcp_close_tout_expired(sk) && mptcp_orphan_keep(sk)) {
 		mptcp_start_tout_timer(sk);
-		__mptcp_push_pending(sk, 0);
+		__mptcp_push_pending(sk, 0, 0);
 	}
 
 	/* TCP will close the subflow, as with its own orphans */
@@ -4154,7 +4194,7 @@ static void mptcp_release_cb(struct sock *sk)
 		if (flags & BIT(MPTCP_FLUSH_JOIN_LIST))
 			__mptcp_flush_join_list(sk, &join_list);
 		if (flags & BIT(MPTCP_PUSH_PENDING))
-			__mptcp_push_pending(sk, 0);
+			__mptcp_push_pending(sk, 0, 0);
 		if (flags & BIT(MPTCP_RETRANSMIT))
 			__mptcp_retrans(sk);
 		if (spool_bl && __mptcp_move_skbs(sk, &skbs, &moved)) {
