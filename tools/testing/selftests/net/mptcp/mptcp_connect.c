@@ -549,6 +549,7 @@ static ssize_t do_recvmsg_cmsg(const int fd, char *buf, const size_t len)
 	};
 	int flags = 0;
 	unsigned int last_hint = tcp_inq.last;
+	unsigned int siocinq;
 	int ret = recvmsg(fd, &msg, flags);
 
 	if (ret <= 0) {
@@ -587,6 +588,15 @@ static ssize_t do_recvmsg_cmsg(const int fd, char *buf, const size_t len)
 				tcp_inq.expect_eof = true;
 			}
 		}
+
+		if (ioctl(fd, SIOCINQ, &siocinq) < 0)
+			xerror("ioctl(SIOCINQ) failed: %s\n", strerror(errno));
+		if (siocinq + 1 < tcp_inq.last)
+			xerror("SIOCINQ %u too small vs tcp_inq hint %u\n",
+			       siocinq, tcp_inq.last);
+		if (tcp_inq.expect_eof && siocinq != 0)
+			xerror("SIOCINQ %u with DATA_FIN pending, expected 0\n",
+			       siocinq);
 	}
 
 	return ret;
