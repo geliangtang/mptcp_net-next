@@ -357,22 +357,33 @@ static int __init bpf_mptcp_kfunc_init(void)
 }
 late_initcall(bpf_mptcp_kfunc_init);
 
+static void mptcp_bpf_read_complete(struct sock *sk, u32 len)
+{
+	struct mptcp_sock *msk = mptcp_sk(sk);
+
+	msk->read_copied += len;
+	set_bit(MPTCP_WORK_READ_COMPLETE, &msk->flags);
+	mptcp_schedule_work(sk);
+}
+
+static void mptcp_bpf_consume(struct sock *sk, u32 len)
+{
+	struct mptcp_sock *msk = mptcp_sk(sk);
+
+	WRITE_ONCE(msk->bytes_consumed, msk->bytes_consumed + len);
+	WRITE_ONCE(msk->copied_seq, msk->copied_seq + len);
+	mptcp_bpf_read_complete(sk, len);
+}
+
 void mptcp_eat_skb(struct sock *sk, struct sk_buff *skb)
 {
-	struct mptcp_sock *msk;
-
 	if (!skb || !skb->len || !msk_is_mptcp(sk))
 		return;
 
 	if (skb_bpf_strparser(skb))
 		return;
 
-	msk = mptcp_sk(sk);
-	WRITE_ONCE(msk->bytes_consumed, msk->bytes_consumed + skb->len);
-	WRITE_ONCE(msk->copied_seq, msk->copied_seq + skb->len);
-	msk->read_copied += skb->len;
-	set_bit(MPTCP_WORK_READ_COMPLETE, &msk->flags);
-	mptcp_schedule_work(sk);
+	mptcp_bpf_consume(sk, skb->len);
 }
 
 enum {
@@ -402,10 +413,8 @@ static int mptcp_bpf_recvmsg_parser(struct sock *sk, struct msghdr *msg,
 {
 	int peek = flags & MSG_PEEK;
 	struct sk_psock *psock;
-	struct mptcp_sock *msk;
-	u64 fin_seq;
+	u32 from_self = 0;
 	int copied;
-	u32 seq;
 
 	if (unlikely(flags & MSG_ERRQUEUE))
 		return inet_recv_error(sk, msg, len);
@@ -418,22 +427,12 @@ static int mptcp_bpf_recvmsg_parser(struct sock *sk, struct msghdr *msg,
 		return mptcp_recvmsg(sk, msg, len, flags);
 
 	lock_sock(sk);
-	msk = mptcp_sk(sk);
-	seq = READ_ONCE(msk->copied_seq);
-	copied = __tcp_bpf_recvmsg_parser(psock, msg, len, flags, &seq);
-	if (copied >= 0) {
-		if (!peek) {
-			if (!copied && sk_psock_queue_empty(psock) &&
-			    mptcp_pending_eof(sk, &fin_seq) &&
-			    seq == (u32)fin_seq)
-				seq++;
-			WRITE_ONCE(msk->copied_seq, seq);
-		}
-		if (copied > 0) {
-			msk->read_copied += copied;
-			set_bit(MPTCP_WORK_READ_COMPLETE, &msk->flags);
-			mptcp_schedule_work(sk);
-		}
+	copied = __tcp_bpf_recvmsg_parser(psock, msg, len, flags, &from_self);
+	if (!peek && copied > 0 && from_self) {
+		if (READ_ONCE(psock->progs.stream_parser))
+			mptcp_bpf_read_complete(sk, from_self);
+		else
+			mptcp_bpf_consume(sk, from_self);
 	}
 
 	release_sock(sk);
@@ -571,6 +570,8 @@ BPF_CALL_4(mptcp_sock_map_update, struct bpf_sock_ops_kern *, sops,
 {
 	struct sock *sk = sops->sk;
 	struct mptcp_sock *msk;
+	struct sock *parent;
+	int ret;
 
 	WARN_ON_ONCE(!rcu_read_lock_held());
 
@@ -580,14 +581,34 @@ BPF_CALL_4(mptcp_sock_map_update, struct bpf_sock_ops_kern *, sops,
 		return -EOPNOTSUPP;
 
 	msk = bpf_mptcp_sock_from_subflow(sk);
-	if (msk) {
-		if (sk != READ_ONCE(msk->first))
-			return -EINVAL;
-
-		sk = (struct sock *)msk;
+	if (!msk) {
+		if (!sk || !sk_fullsock(sk) ||
+		    !READ_ONCE(sk->sk_prot)->psock_update_sk_prot)
+			return -EOPNOTSUPP;
+		return sock_map_update_common(map, *(u32 *)key, sk, flags);
 	}
 
-	return sock_map_update_common(map, *(u32 *)key, sk, flags);
+	parent = (struct sock *)msk;
+	/* mptcp_listen() already holds the parent socket lock. */
+	if (sops->op == BPF_SOCK_OPS_TCP_LISTEN_CB) {
+		if (sk != READ_ONCE(msk->first))
+			return -EINVAL;
+		return sock_map_update_common(map, *(u32 *)key, parent, flags);
+	}
+
+	/* The established callbacks run with only the subflow locked. */
+	if (!spin_trylock_bh(&parent->sk_lock.slock))
+		return -EBUSY;
+	if (sk != READ_ONCE(msk->first))
+		ret = -EINVAL;
+	else if (sock_owned_by_user(parent))
+		ret = -EBUSY;
+	else if (parent->sk_state != TCP_ESTABLISHED)
+		ret = -EOPNOTSUPP;
+	else
+		ret = sock_map_update_common(map, *(u32 *)key, parent, flags);
+	mptcp_data_unlock(parent);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mptcp_sock_map_update);
 
@@ -595,38 +616,21 @@ EXPORT_SYMBOL_GPL(mptcp_sock_map_update);
 int mptcp_bpf_strp_read_sock(struct strparser *strp, read_descriptor_t *desc,
 			     sk_read_actor_t recv_actor)
 {
+	struct sk_psock *psock = container_of(strp, struct sk_psock, strp);
 	struct sock *sk = strp->sk;
-	struct sk_psock *psock;
 	struct mptcp_sock *msk;
-	int copied = 0;
+	int copied;
 	u32 seq;
 
 	msk = mptcp_sk(sk);
-	rcu_read_lock();
-	psock = sk_psock(sk);
-	if (WARN_ON_ONCE(!psock)) {
-		desc->error = -EINVAL;
-		goto out;
-	}
+	seq = READ_ONCE(msk->copied_seq);
 
-	psock->ingress_bytes = 0;
-	seq = psock->copied_seq;
-	copied = mptcp_read_sock_noack(sk, desc, recv_actor, &seq);
-	psock->copied_seq = seq;
-	if (copied < 0)
-		goto out;
-
-	/* recv_actor may redirect skb to another socket (SK_REDIRECT) or
-	 * just put skb into ingress queue of current socket (SK_PASS).
-	 * For SK_REDIRECT, we need to ack the frame immediately but for
-	 * SK_PASS, we want to delay the ack until mptcp_bpf_recvmsg_parser().
-	 */
-	WRITE_ONCE(msk->copied_seq, seq - psock->ingress_bytes);
-	msk->read_copied += copied - psock->ingress_bytes;
-	set_bit(MPTCP_WORK_READ_COMPLETE, &msk->flags);
-	mptcp_schedule_work(sk);
-out:
-	rcu_read_unlock();
+	/* A native reader can advance the cursor between parser callbacks. */
+	if (unlikely(psock->copied_seq != seq))
+		psock->copied_seq = seq;
+	copied = mptcp_read_sock_noack(sk, desc, recv_actor,
+				       &psock->copied_seq);
+	WRITE_ONCE(msk->copied_seq, psock->copied_seq);
 	return copied;
 }
 #endif /* CONFIG_BPF_STREAM_PARSER */
