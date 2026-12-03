@@ -19,6 +19,7 @@ TEST_PROGS := \
 	mptcp_nvme.sh \
 	mptcp_restore.sh \
 	mptcp_sockopt.sh \
+	mptcp_splice_pages.sh \
 	mptcp_tls.sh \
 	mptcp_zerocopy.sh \
 	mptcp_zerocopy_1.sh \
@@ -35,6 +36,7 @@ TEST_GEN_FILES := \
 	mptcp_diag \
 	mptcp_join_race \
 	mptcp_sockopt \
+	mptcp_splice_pages \
 	mptcp_zerocopy_receive \
 	mptcp_zerocopy_1 \
 	msg_zerocopy \
