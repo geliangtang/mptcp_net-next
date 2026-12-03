@@ -671,7 +671,7 @@ static bool mptcp_check_fin_eof(const struct mptcp_sock *msk)
 	       (msk->first && sock_flag(msk->first, SOCK_DONE));
 }
 
-bool mptcp_pending_eof(const struct sock *sk, u64 *seq)
+static bool mptcp_pending_eof(const struct sock *sk, u64 *seq)
 {
 	const struct mptcp_sock *msk = mptcp_sk(sk);
 
@@ -5301,7 +5301,9 @@ struct proto mptcp_prot = {
 	.memory_pressure	= &tcp_memory_pressure,
 	.sysctl_wmem_offset	= offsetof(struct net, ipv4.sysctl_tcp_wmem),
 	.sysctl_rmem_offset	= offsetof(struct net, ipv4.sysctl_tcp_rmem),
+#ifdef CONFIG_BPF_SYSCALL
 	.psock_update_sk_prot	= mptcp_bpf_update_proto,
+#endif
 	.sysctl_mem	= sysctl_tcp_mem,
 	.obj_size	= sizeof(struct mptcp_sock),
 	.slab_flags	= SLAB_TYPESAFE_BY_RCU,

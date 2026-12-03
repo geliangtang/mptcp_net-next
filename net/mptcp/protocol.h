@@ -1478,7 +1478,6 @@ static inline void mptcp_join_cookie_init(void) {}
 int mptcp_recvmsg(struct sock *sk, struct msghdr *msg, size_t len, int flags);
 int mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len);
 int mptcp_ioctl(struct sock *sk, int cmd, int *karg);
-bool mptcp_pending_eof(const struct sock *sk, u64 *seq);
 int mptcp_read_sock_noack(struct sock *sk, read_descriptor_t *desc,
 			  sk_read_actor_t recv_actor, u32 *seq);
 
@@ -1487,12 +1486,6 @@ int mptcp_bpf_update_proto(struct sock *sk, struct sk_psock *psock,
 			   bool restore);
 void mptcp_bpf_clone(const struct sock *sk, struct sock *newsk);
 #else
-static inline int
-mptcp_bpf_update_proto(struct sock *sk, struct sk_psock *psock, bool restore)
-{
-	return -EOPNOTSUPP;
-}
-
 static inline void mptcp_bpf_clone(const struct sock *sk, struct sock *newsk) {}
 #endif
 

@@ -261,8 +261,6 @@ static inline __be32 mptcp_reset_option(const struct sk_buff *skb)
 
 void mptcp_active_detect_blackhole(struct sock *sk, bool expired);
 
-void mptcp_eat_skb(struct sock *sk, struct sk_buff *skb);
-
 int mptcp_bpf_strp_read_sock(struct strparser *strp, read_descriptor_t *desc,
 			     sk_read_actor_t recv_actor);
 
@@ -358,8 +356,6 @@ static inline __be32 mptcp_reset_option(const struct sk_buff *skb)  { return hto
 
 static inline void mptcp_active_detect_blackhole(struct sock *sk, bool expired) { }
 
-static inline void mptcp_eat_skb(struct sock *sk, struct sk_buff *skb) { }
-
 static inline int mptcp_bpf_strp_read_sock(struct strparser *strp, read_descriptor_t *desc,
 					   sk_read_actor_t recv_actor)
 {
@@ -386,8 +382,10 @@ static inline void mptcpv6_handle_mapped(struct sock *sk, bool mapped) { }
 #endif
 
 #if defined(CONFIG_MPTCP) && defined(CONFIG_BPF_SYSCALL)
+void mptcp_eat_skb(struct sock *sk, struct sk_buff *skb);
 struct mptcp_sock *bpf_mptcp_sock_from_subflow(struct sock *sk);
 #else
+static inline void mptcp_eat_skb(struct sock *sk, struct sk_buff *skb) { }
 static inline struct mptcp_sock *bpf_mptcp_sock_from_subflow(struct sock *sk) { return NULL; }
 #endif
 

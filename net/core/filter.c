@@ -8987,7 +8987,7 @@ xdp_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
 const struct bpf_func_proto bpf_sock_map_update_proto __weak;
 const struct bpf_func_proto bpf_sock_hash_update_proto __weak;
 
-#if IS_ENABLED(CONFIG_MPTCP)
+#if defined(CONFIG_MPTCP) && defined(CONFIG_BPF_SYSCALL)
 static const struct bpf_func_proto mptcp_sock_map_update_proto;
 #endif
 
@@ -9011,7 +9011,7 @@ sock_ops_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
 		return &bpf_sock_map_update_proto;
 	case BPF_FUNC_sock_hash_update:
 		return &bpf_sock_hash_update_proto;
-#if IS_ENABLED(CONFIG_MPTCP)
+#if defined(CONFIG_MPTCP) && defined(CONFIG_BPF_SYSCALL)
 	case BPF_FUNC_mptcp_sock_map_update:
 		return &mptcp_sock_map_update_proto;
 #endif
@@ -11962,6 +11962,7 @@ static const struct bpf_func_proto sk_select_reuseport_proto = {
 	.arg4_type	= ARG_ANYTHING,
 };
 
+#if defined(CONFIG_MPTCP) && defined(CONFIG_BPF_SYSCALL)
 static const struct bpf_func_proto mptcp_sock_map_update_proto = {
 	.func		= mptcp_sock_map_update,
 	.gpl_only	= false,
@@ -11981,6 +11982,7 @@ static const struct bpf_func_proto mptcp_sk_select_reuseport_proto = {
 	.arg3_type      = ARG_PTR_TO_MAP_KEY,
 	.arg4_type	= ARG_ANYTHING,
 };
+#endif
 
 BPF_CALL_4(sk_reuseport_load_bytes,
 	   const struct sk_reuseport_kern *, reuse_kern, u32, offset,
