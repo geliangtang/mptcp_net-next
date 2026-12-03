@@ -185,7 +185,7 @@ static bool __mptcp_try_coalesce(struct sock *sk, struct sk_buff *to,
 {
 	int limit = READ_ONCE(sk->sk_rcvbuf);
 
-	if (MPTCP_SKB_CB(from)->map_seq64 != mptcp_end_dsn(to) ||
+	if (MPTCP_SKB_CB(from)->map_seq64 != skb_end_seq(to) ||
 	    (MPTCP_SKB_CB(from)->flags & MPTCP_SKB_CB_F_OFFSET) ||
 	    ((to->len + from->len) > (limit >> 3)) ||
 	    test_bit(MPTCP_ZEROCOPY_RX, &mptcp_sk(sk)->flags) ||
@@ -284,7 +284,7 @@ static void mptcp_prune_ofo_queue(struct sock *sk,
 		struct sk_buff *skb = rb_to_skb(node);
 
 		/* Stop pruning if the incoming skb would land in OoO tail. */
-		if (after64(mptcp_dsn(in_skb), mptcp_dsn(skb)))
+		if (after64(skb_map_seq(in_skb), skb_map_seq(skb)))
 			break;
 
 		pruned = true;
@@ -334,8 +334,8 @@ static void mptcp_data_queue_ofo(struct mptcp_sock *msk, struct sk_buff *skb)
 	struct sk_buff *skb1;
 	u64 ack_seq;
 
-	seq = mptcp_dsn(skb);
-	end_seq = mptcp_end_dsn(skb);
+	seq = skb_map_seq(skb);
+	end_seq = skb_end_seq(skb);
 	max_seq = atomic64_read(&msk->rcv_wnd_sent);
 	ack_seq = READ_ONCE(msk->ack_seq);
 
@@ -377,7 +377,7 @@ static void mptcp_data_queue_ofo(struct mptcp_sock *msk, struct sk_buff *skb)
 	}
 
 	/* Can avoid an rbtree lookup if we are adding skb after ooo_last_skb */
-	if (!before64(seq, mptcp_end_dsn(msk->ooo_last_skb))) {
+	if (!before64(seq, skb_end_seq(msk->ooo_last_skb))) {
 		MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_OFOQUEUETAIL);
 		parent = &msk->ooo_last_skb->rbnode;
 		p = &parent->rb_right;
@@ -389,18 +389,18 @@ static void mptcp_data_queue_ofo(struct mptcp_sock *msk, struct sk_buff *skb)
 	while (*p) {
 		parent = *p;
 		skb1 = rb_to_skb(parent);
-		if (before64(seq, mptcp_dsn(skb1))) {
+		if (before64(seq, skb_map_seq(skb1))) {
 			p = &parent->rb_left;
 			continue;
 		}
-		if (before64(seq, mptcp_end_dsn(skb1))) {
-			if (!after64(end_seq, mptcp_end_dsn(skb1))) {
+		if (before64(seq, skb_end_seq(skb1))) {
+			if (!after64(end_seq, skb_end_seq(skb1))) {
 				/* All the bits are present. Drop. */
 				mptcp_drop(sk, skb);
 				MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_DUPDATA);
 				return;
 			}
-			if (after64(seq, mptcp_dsn(skb1))) {
+			if (after64(seq, skb_map_seq(skb1))) {
 				/* partial overlap:
 				 *     |     skb      |
 				 *  |     skb1    |
@@ -431,7 +431,7 @@ insert:
 merge_right:
 	/* Remove other segments covered by skb. */
 	while ((skb1 = skb_rb_next(skb)) != NULL) {
-		if (before64(end_seq, mptcp_end_dsn(skb1)))
+		if (before64(end_seq, skb_end_seq(skb1)))
 			break;
 		rb_erase(&skb1->rbnode, &msk->out_of_order_queue);
 		mptcp_drop(sk, skb1);
@@ -505,14 +505,14 @@ static bool mptcp_post_data_fin(struct sock *sk, const struct sk_buff *skb)
 
 	smp_rmb(); /* pair with smp_wmb in mptcp_update_rcv_data_fin */
 	/* Keep ack_seq from advancing past a pending DATA_FIN. */
-	return after64(mptcp_end_dsn(skb), READ_ONCE(msk->rcv_data_fin_seq));
+	return after64(skb_end_seq(skb), READ_ONCE(msk->rcv_data_fin_seq));
 }
 
 static bool __mptcp_move_skb(struct sock *sk, struct sk_buff *skb)
 {
 	u32 copy_len = MPTCP_SKB_CB(skb)->end_seq - MPTCP_SKB_CB(skb)->map_seq;
 	struct mptcp_sock *msk = mptcp_sk(sk);
-	u64 dsn = mptcp_dsn(skb);
+	u64 dsn = skb_map_seq(skb);
 	struct sk_buff *tail;
 
 	mptcp_borrow_fwdmem(sk, skb);
@@ -563,8 +563,8 @@ insert:
 	}
 
 	/* Partial packet */
-	if (after64(mptcp_end_dsn(skb), msk->ack_seq)) {
-		copy_len = (u32)mptcp_end_dsn(skb) -
+	if (after64(skb_end_seq(skb), msk->ack_seq)) {
+		copy_len = (u32)skb_end_seq(skb) -
 			   (after(msk->copied_seq, (u32)msk->ack_seq) ?
 			    msk->copied_seq : (u32)msk->ack_seq);
 		goto insert;
@@ -979,7 +979,7 @@ static bool __mptcp_ofo_queue(struct mptcp_sock *msk)
 	while (p) {
 		ack_seq = msk->ack_seq;
 		skb = rb_to_skb(p);
-		if (after64(mptcp_dsn(skb), ack_seq))
+		if (after64(skb_map_seq(skb), ack_seq))
 			break;
 
 		p = rb_next(p);
@@ -992,7 +992,7 @@ static bool __mptcp_ofo_queue(struct mptcp_sock *msk)
 			continue;
 		}
 
-		end_seq = mptcp_end_dsn(skb);
+		end_seq = skb_end_seq(skb);
 		if (unlikely(!after64(end_seq, ack_seq))) {
 			mptcp_drop(sk, skb);
 			MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_DUPDATA);
@@ -2829,7 +2829,7 @@ static int __mptcp_recvmsg_mskq(struct sock *sk, struct msghdr *msg,
 
 		if (unlikely(before(*seq, MPTCP_SKB_CB(skb)->map_seq))) {
 			if (!(flags & MSG_PEEK)) {
-				*seq = (u32)mptcp_end_dsn(skb);
+				*seq = (u32)skb_end_seq(skb);
 				msk->bytes_consumed += MPTCP_SKB_CB(skb)->end_seq -
 						       MPTCP_SKB_CB(skb)->map_seq;
 				mptcp_eat_recv_skb(sk, skb);
@@ -5701,7 +5701,7 @@ static struct sk_buff *__mptcp_recv_skb(struct sock *sk, u32 *seq, u32 *off)
 
 	while ((skb = skb_peek(&sk->sk_receive_queue)) != NULL) {
 		if (unlikely(before(*seq, MPTCP_SKB_CB(skb)->map_seq))) {
-			*seq = (u32)mptcp_end_dsn(skb);
+			*seq = (u32)skb_end_seq(skb);
 			msk->bytes_consumed += MPTCP_SKB_CB(skb)->end_seq -
 					       MPTCP_SKB_CB(skb)->map_seq;
 			mptcp_eat_recv_skb(sk, skb);
@@ -5936,7 +5936,7 @@ static int mptcp_read_skb(struct sock *sk, skb_read_actor_t recv_actor)
 		__skb_unlink(skb, &sk->sk_receive_queue);
 		WARN_ON_ONCE(!skb_set_owner_sk_safe(skb, sk));
 		is_fin = mptcp_pending_eof(sk, &fin_seq) &&
-			 !before64(mptcp_end_dsn(skb), fin_seq);
+			 !before64(skb_end_seq(skb), fin_seq);
 		used = recv_actor(sk, skb);
 		if (used < 0) {
 			if (!copied)
@@ -6139,7 +6139,7 @@ int mptcp_zerocopy_receive(struct sock *sk, struct tcp_zerocopy_receive *zc)
 				     (mptcp_pending_eof(sk, &fin_seq) &&
 				      !before64(MPTCP_SKB_CB(skb)->map_seq64,
 						fin_seq)))) {
-				seq = (u32)mptcp_end_dsn(skb);
+				seq = (u32)skb_end_seq(skb);
 				msk->bytes_consumed += skb->len;
 				mptcp_eat_recv_skb(sk, skb);
 				skb = NULL;

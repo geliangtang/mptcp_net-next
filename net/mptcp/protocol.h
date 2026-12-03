@@ -1444,12 +1444,12 @@ static inline bool subflow_simultaneous_connect(struct sock *sk)
 	return sk->sk_state == TCP_SYN_RECV && is_active_ssk(subflow);
 }
 
-static inline u64 mptcp_end_dsn(const struct sk_buff *skb)
+static inline u64 skb_end_seq(const struct sk_buff *skb)
 {
 	return MPTCP_SKB_CB(skb)->map_seq64 + skb->len;
 }
 
-static inline u64 mptcp_dsn(const struct sk_buff *skb)
+static inline u64 skb_map_seq(const struct sk_buff *skb)
 {
 	return MPTCP_SKB_CB(skb)->map_seq64 + skb->len -
 	       (MPTCP_SKB_CB(skb)->end_seq - MPTCP_SKB_CB(skb)->map_seq);
