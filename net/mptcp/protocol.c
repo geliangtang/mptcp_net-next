@@ -1293,7 +1293,7 @@ static bool mptcp_frag_can_collapse_to(const struct mptcp_sock *msk,
 				       const struct page_frag *pfrag,
 				       const struct mptcp_data_frag *df)
 {
-	return df && !df->ubuf && !df->eor &&
+	return df && !df->ubuf && !df->splice && !df->eor &&
 		pfrag->page == df->page &&
 		pfrag->size - pfrag->offset > 0 &&
 		(!test_bit(MPTCP_ZEROCOPY_TX, &msk->flags) ||
@@ -1375,7 +1375,10 @@ static void dfrag_clear(struct sock *sk, struct mptcp_data_frag *dfrag)
 	}
 	page = dfrag->page;
 	dfrag_uncharge(sk, len);
-	mptcp_free_copy_dfrag(dfrag);
+	if (dfrag->splice)
+		kfree(dfrag);
+	else
+		mptcp_free_copy_dfrag(dfrag);
 	put_page(page);
 }
 
@@ -1532,6 +1535,7 @@ mptcp_carve_data_frag(const struct mptcp_sock *msk, struct page_frag *pfrag)
 	dfrag->already_sent = 0;
 	dfrag->page = pfrag->page;
 	dfrag->eor = 0;
+	dfrag->splice = 0;
 	dfrag->ubuf = NULL;
 
 	return dfrag;
@@ -1887,6 +1891,21 @@ alloc_skb:
 			if (zc)
 				skb_shinfo(skb)->flags |= SKBFL_PURE_ZEROCOPY;
 		}
+	} else if (dfrag->splice) {
+		struct iov_iter from;
+		struct bio_vec bv;
+		ssize_t ret;
+
+		bvec_set_page(&bv, page, copy, offset);
+		iov_iter_bvec(&from, ITER_SOURCE, &bv, 1, copy);
+		ret = skb_splice_from_iter(skb, &from, copy);
+		if (ret <= 0) {
+			tcp_remove_empty_skb(ssk);
+			return ret ?: -EAGAIN;
+		}
+		skb_shinfo(skb)->flags |= SKBFL_SHARED_FRAG;
+		copy = ret;
+		truesize = copy;
 	} else if (can_coalesce) {
 		skb_frag_size_add(&skb_shinfo(skb)->frags[i - 1], copy);
 	} else {
@@ -1894,9 +1913,11 @@ alloc_skb:
 		skb_fill_page_desc(skb, i, dfrag->page, offset, copy);
 	}
 
-	skb->len += copy;
-	skb->data_len += copy;
-	skb->truesize += truesize;
+	if (!dfrag->splice) {
+		skb->len += copy;
+		skb->data_len += copy;
+		skb->truesize += truesize;
+	}
 	sk_wmem_queued_add(ssk, truesize);
 	if (!zc)
 		sk_mem_charge(ssk, copy);
@@ -2572,6 +2593,55 @@ static bool mptcp_rate_check_app_limited(struct sock *sk)
 	return true;
 }
 
+static ssize_t mptcp_sendmsg_splice_iter(struct sock *sk, struct msghdr *msg,
+					 u32 copy_limit)
+{
+	struct page *pages[1], **ppages = pages;
+	struct mptcp_sock *msk = mptcp_sk(sk);
+	struct iov_iter *iter = &msg->msg_iter;
+	struct mptcp_data_frag *dfrag;
+	size_t offset;
+	ssize_t len;
+	int ret;
+
+	copy_limit = min_t(u32, copy_limit, U16_MAX);
+	len = iov_iter_extract_pages(iter, &ppages, copy_limit, 1, 0, &offset);
+	if (len <= 0)
+		return len ?: -EFAULT;
+
+	ret = -EFAULT;
+	if (!sendpage_ok(pages[0]) || !try_get_page(pages[0]))
+		goto revert;
+
+	ret = -ENOMEM;
+	if (!sk_wmem_schedule(sk, len + sizeof(*dfrag)))
+		goto put_page;
+
+	dfrag = kzalloc_obj(*dfrag, GFP_KERNEL_ACCOUNT);
+	if (!dfrag)
+		goto put_page;
+
+	dfrag->data_seq = msk->write_seq;
+	dfrag->data_len = len;
+	dfrag->offset = offset;
+	dfrag->overhead = sizeof(*dfrag);
+	dfrag->page = pages[0];
+	dfrag->splice = 1;
+	sk_mem_charge(sk, len + dfrag->overhead);
+	sk_wmem_queued_add(sk, len + dfrag->overhead);
+	WRITE_ONCE(msk->write_seq, msk->write_seq + len);
+	list_add_tail(&dfrag->list, &msk->rtx_queue);
+	if (!msk->first_pending)
+		msk->first_pending = dfrag;
+	return len;
+
+put_page:
+	put_page(pages[0]);
+revert:
+	iov_iter_revert(iter, len);
+	return ret;
+}
+
 static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 {
 	struct mptcp_sock *msk = mptcp_sk(sk);
@@ -2579,6 +2649,7 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 	struct mptcp_data_frag *tail;
 	bool app_limited = false;
 	struct page_frag *pfrag;
+	bool splice = false;
 	size_t copied = 0;
 	bool zc = false;
 	int ret = 0;
@@ -2588,7 +2659,8 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 
 	/* silently ignore everything else */
 	msg->msg_flags &= MSG_MORE | MSG_DONTWAIT | MSG_NOSIGNAL |
-			  MSG_FASTOPEN | MSG_EOR | MSG_ZEROCOPY;
+			  MSG_FASTOPEN | MSG_EOR | MSG_ZEROCOPY |
+			  MSG_SPLICE_PAGES;
 
 	mptcp_rps_record_subflows(msk);
 
@@ -2607,6 +2679,12 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 		}
 		zc = true;
 	}
+
+	if ((msg->msg_flags & MSG_SPLICE_PAGES) && !zc && len &&
+	    iov_iter_is_bvec(&msg->msg_iter) && PAGE_SIZE <= U16_MAX + 1)
+		splice = true;
+	if (!splice)
+		msg->msg_flags &= ~MSG_SPLICE_PAGES;
 
 	if (unlikely(inet_test_bit(DEFER_CONNECT, sk) ||
 		     msg->msg_flags & MSG_FASTOPEN)) {
@@ -2668,6 +2746,21 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 				if (copied)
 					goto do_error;
 				zc = false;
+			} else if (ret < 0) {
+				goto do_error;
+			} else {
+				copied += ret;
+				continue;
+			}
+		}
+
+		if (splice) {
+			ret = mptcp_sendmsg_splice_iter(sk, msg, copy_limit);
+			if (ret == -EAGAIN || ret == -ENOMEM)
+				goto wait_for_memory;
+			if (ret == -EFAULT) {
+				msg->msg_flags &= ~MSG_SPLICE_PAGES;
+				splice = false;
 			} else if (ret < 0) {
 				goto do_error;
 			} else {

@@ -299,7 +299,7 @@ struct mptcp_data_frag {
 	u16 data_len;
 	u16 offset;
 	u8 overhead;
-	u8 eor;			/* currently using 1 bit */
+	u8 eor:1, splice:1;	/* currently using 1 bit */
 	u16 already_sent;
 	struct page *page;
 	struct ubuf_info *ubuf;
