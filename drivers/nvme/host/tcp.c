@@ -9,6 +9,7 @@
 #include <linux/jiffies.h>
 #include <linux/slab.h>
 #include <linux/err.h>
+#include <linux/errqueue.h>
 #include <linux/crc32.h>
 #include <linux/nvme-tcp.h>
 #include <linux/nvme-keyring.h>
@@ -1222,6 +1223,25 @@ static void nvme_tcp_fail_request(struct nvme_tcp_request *req)
 	}
 }
 
+static void nvme_tcp_drain_errqueue(struct nvme_tcp_queue *queue)
+{
+	struct sock_exterr_skb serr;
+	struct msghdr msg = {
+		.msg_flags = MSG_DONTWAIT | MSG_ERRQUEUE,
+	};
+	struct kvec iov = {
+		.iov_base = &serr,
+		.iov_len = sizeof(serr),
+	};
+
+	if (skb_queue_empty_lockless(&queue->sock->sk->sk_error_queue))
+		return;
+
+	while (kernel_recvmsg(queue->sock, &msg, &iov, 1, sizeof(serr),
+			      MSG_DONTWAIT | MSG_ERRQUEUE) > 0)
+		;
+}
+
 static int nvme_tcp_try_send_data(struct nvme_tcp_request *req)
 {
 	struct nvme_tcp_queue *queue = req->queue;
@@ -1239,18 +1259,30 @@ static int nvme_tcp_try_send_data(struct nvme_tcp_request *req)
 	int req_data_sent = req->data_sent;
 	int ret;
 
+	if (sock_flag(queue->sock->sk, SOCK_ZEROCOPY) &&
+	    !nvme_tcp_queue_tls(queue)) {
+		msg.msg_flags &= ~MSG_SPLICE_PAGES;
+		msg.msg_flags |= MSG_ZEROCOPY;
+	}
+
 	if (last && !queue->data_digest && !nvme_tcp_queue_more(queue))
 		msg.msg_flags |= MSG_EOR;
 	else
 		msg.msg_flags |= MSG_MORE;
 
 	if (!sendpages_ok(page, len, offset))
-		msg.msg_flags &= ~MSG_SPLICE_PAGES;
+		msg.msg_flags &= ~(MSG_SPLICE_PAGES | MSG_ZEROCOPY);
 
 	iter = req->iter;
 	iov_iter_truncate(&iter, len);
 	msg.msg_iter = iter;
 	ret = sock_sendmsg(queue->sock, &msg);
+	if (ret == -ENOBUFS && (msg.msg_flags & MSG_ZEROCOPY)) {
+		nvme_tcp_drain_errqueue(queue);
+		msg.msg_flags &= ~MSG_ZEROCOPY;
+		msg.msg_flags |= MSG_SPLICE_PAGES;
+		ret = sock_sendmsg(queue->sock, &msg);
+	}
 	if (ret <= 0)
 		return ret;
 
@@ -1389,6 +1421,8 @@ static int nvme_tcp_try_send(struct nvme_tcp_queue *queue)
 	struct nvme_tcp_request *req;
 	unsigned int noreclaim_flag;
 	int ret = 1;
+
+	nvme_tcp_drain_errqueue(queue);
 
 	if (!queue->request) {
 		queue->request = nvme_tcp_fetch_request(queue);
@@ -2162,6 +2196,8 @@ static int nvme_tcp_alloc_queue(struct nvme_ctrl *nctrl, int qid,
 
 	/* Set TCP no delay */
 	nvme_tcp_sock_set_nodelay(queue->sock->sk);
+
+	nvme_tcp_sock_set_zerocopy(queue->sock->sk);
 
 	/*
 	 * Cleanup whatever is sitting in the TCP transmit queue on socket
