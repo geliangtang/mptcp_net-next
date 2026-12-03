@@ -53,6 +53,17 @@ static inline void nvme_tcp_sock_set_nodelay(struct sock *sk)
 		pr_warn("failed to set TCP_NODELAY: %d\n", ret);
 }
 
+static inline void nvme_tcp_sock_set_zerocopy(struct sock *sk)
+{
+	int val = 1;
+	int ret;
+
+	ret = do_sock_setsockopt(sk->sk_socket, true, SOL_SOCKET, SO_ZEROCOPY,
+				 KERNEL_SOCKPTR(&val), sizeof(val));
+	if (ret)
+		pr_warn("failed to set SO_ZEROCOPY: %d\n", ret);
+}
+
 static inline void nvme_tcp_sock_set_tos(struct sock *sk, int tos)
 {
 	int ret;
