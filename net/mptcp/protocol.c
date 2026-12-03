@@ -1316,8 +1316,12 @@ static void dfrag_clear(struct sock *sk, struct mptcp_data_frag *dfrag)
 	if (dfrag->ubuf)
 		net_zcopy_put(dfrag->ubuf);
 	put_page(page);
-	if (!frag_in_page)
-		kfree(dfrag);
+	if (!frag_in_page) {
+		if (PageSlab(virt_to_page(dfrag)))
+			kfree(dfrag);
+		else
+			put_page(virt_to_page(dfrag));
+	}
 }
 
 /* called under both the msk socket lock and the data lock */
@@ -1467,6 +1471,7 @@ mptcp_carve_data_frag(const struct mptcp_sock *msk, struct page_frag *pfrag)
 	dfrag->already_sent = 0;
 	dfrag->page = pfrag->page;
 	dfrag->eor = 0;
+	dfrag->splice = 0;
 	dfrag->ubuf = NULL;
 
 	return dfrag;
@@ -1614,10 +1619,13 @@ static int mptcp_sendmsg_frag(struct sock *sk, struct sock *ssk,
 	bool can_coalesce = false;
 	bool reuse_skb = true;
 	struct sk_buff *skb;
+	struct iov_iter from;
+	struct bio_vec bv;
 	size_t truesize;
 	size_t copy;
 	int avail;
 	bool zc;
+	int ret;
 	int i;
 
 	pr_debug("msk=%p ssk=%p sending dfrag at seq=%llu len=%u already sent=%u\n",
@@ -1749,25 +1757,37 @@ alloc_skb:
 		subflow->check_app_limited = false;
 	}
 
-	if (can_coalesce) {
+	if (dfrag->splice) {
+		bvec_set_page(&bv, dfrag->page, copy, offset);
+		iov_iter_bvec(&from, ITER_SOURCE, &bv, 1, copy);
+		i = skb_shinfo(skb)->nr_frags;
+		ret = skb_splice_from_iter(skb, &from, copy);
+		if (ret != copy) {
+			tcp_remove_empty_skb(ssk);
+			return ret < 0 ? ret : -EAGAIN;
+		}
+		can_coalesce = skb_shinfo(skb)->nr_frags == i;
+	} else if (can_coalesce) {
 		skb_frag_size_add(&skb_shinfo(skb)->frags[i - 1], copy);
 	} else {
 		get_page(dfrag->page);
 		skb_fill_page_desc(skb, i, dfrag->page, offset, copy);
+	}
 
-		if (dfrag->ubuf && !skb_zcopy(skb)) {
-			skb_zcopy_set(skb, dfrag->ubuf, NULL);
-			if (zc)
-				skb_shinfo(skb)->flags |= SKBFL_PURE_ZEROCOPY;
-		}
+	if (!can_coalesce && dfrag->ubuf && !skb_zcopy(skb)) {
+		skb_zcopy_set(skb, dfrag->ubuf, NULL);
+		if (zc)
+			skb_shinfo(skb)->flags |= SKBFL_PURE_ZEROCOPY;
 	}
 
 	zc = skb_zcopy_pure(skb);
 
-	skb->len += copy;
-	skb->data_len += copy;
 	truesize = (!can_coalesce && zc) ? PAGE_SIZE : copy;
-	skb->truesize += truesize;
+	if (!dfrag->splice) {
+		skb->len += copy;
+		skb->data_len += copy;
+		skb->truesize += truesize;
+	}
 	sk_wmem_queued_add(ssk, truesize);
 	if (!zc)
 		sk_mem_charge(ssk, copy);
@@ -2398,6 +2418,32 @@ static ssize_t mptcp_sendmsg_zerocopy_iter(struct sock *sk, struct msghdr *msg,
 	return pg_len;
 }
 
+static ssize_t mptcp_sendmsg_splice_iter(struct msghdr *msg, u32 copy_limit,
+					 struct page **page, size_t *pg_off)
+{
+	struct page *pages[1] = {};
+	struct page **ppages = pages;
+	ssize_t pg_len;
+
+	pg_len = iov_iter_extract_pages(&msg->msg_iter, &ppages, copy_limit,
+					1, 0, pg_off);
+	if (pg_len <= 0)
+		return pg_len ?: -EFAULT;
+
+	if (!sendpage_ok(pages[0]) || !try_get_page(pages[0])) {
+		iov_iter_revert(&msg->msg_iter, pg_len);
+		return -EFAULT;
+	}
+
+	if (pg_len > U16_MAX) {
+		iov_iter_revert(&msg->msg_iter, pg_len - U16_MAX);
+		pg_len = U16_MAX;
+	}
+
+	*page = pages[0];
+	return pg_len;
+}
+
 static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 {
 	struct mptcp_sock *msk = mptcp_sk(sk);
@@ -2405,6 +2451,7 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 	bool app_limited = false;
 	struct page_frag *pfrag;
 	size_t copied = 0;
+	bool splice = false;
 	bool zc = false;
 	int ret = 0;
 	long timeo;
@@ -2413,7 +2460,8 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 
 	/* silently ignore everything else */
 	msg->msg_flags &= MSG_MORE | MSG_DONTWAIT | MSG_NOSIGNAL |
-			  MSG_FASTOPEN | MSG_EOR | MSG_ZEROCOPY;
+			  MSG_FASTOPEN | MSG_EOR | MSG_ZEROCOPY |
+			  MSG_SPLICE_PAGES;
 
 	mptcp_rps_record_subflows(msk);
 
@@ -2433,6 +2481,12 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 		uarg_to_msgzc(ubuf)->zerocopy = 0;
 		zc = false;
 	}
+
+	if ((msg->msg_flags & MSG_SPLICE_PAGES) && !zc && len &&
+	    iov_iter_is_bvec(&msg->msg_iter) && PAGE_SIZE <= U16_MAX + 1)
+		splice = true;
+	if (!splice)
+		msg->msg_flags &= ~MSG_SPLICE_PAGES;
 
 	if (unlikely(inet_test_bit(DEFER_CONNECT, sk) ||
 		     msg->msg_flags & MSG_FASTOPEN)) {
@@ -2480,8 +2534,10 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 	while (msg_data_left(msg)) {
 		int total_ts, frag_truesize = 0;
 		struct mptcp_data_frag *dfrag;
+		struct page *page = NULL;
 		bool dfrag_collapsed;
 		size_t psize, offset;
+		size_t pg_off = 0;
 		u32 copy_limit;
 
 		/* ensure fitting the notsent_lowat() constraint */
@@ -2512,13 +2568,30 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 		 */
 		dfrag = mptcp_pending_tail(sk);
 		dfrag_collapsed = mptcp_frag_can_collapse_to(msk, pfrag, dfrag);
+
+		if (splice) {
+			ret = mptcp_sendmsg_splice_iter(msg, copy_limit, &page,
+							&pg_off);
+			if (ret == -EAGAIN || ret == -ENOMEM)
+				goto wait_for_memory;
+			if (ret == -EFAULT) {
+				msg->msg_flags &= ~MSG_SPLICE_PAGES;
+				splice = false;
+			} else if (ret < 0) {
+				goto do_error;
+			} else {
+				psize = ret;
+				dfrag_collapsed = false;
+			}
+		}
+
 		if (!dfrag_collapsed) {
 			if (!mptcp_page_frag_refill(sk, pfrag))
-				goto wait_for_memory;
+				goto drop_page;
 
 			dfrag = mptcp_carve_data_frag(msk, pfrag);
 			if (unlikely(!dfrag))
-				goto wait_for_memory;
+				goto drop_page;
 			frag_truesize = dfrag->overhead;
 		}
 
@@ -2526,37 +2599,49 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 		 * memory accounting will prevent execessive memory usage
 		 * anyway
 		 */
-		offset = dfrag->offset + dfrag->data_len;
-		psize = pfrag->size - offset;
-		psize = min_t(size_t, psize, msg_data_left(msg));
-		psize = min_t(size_t, psize, copy_limit);
+		if (page) {
+			dfrag->offset = pg_off;
+			dfrag->page = page;
+			dfrag->splice = 1;
+		} else {
+			offset = dfrag->offset + dfrag->data_len;
+			psize = pfrag->size - offset;
+			psize = min_t(size_t, psize, msg_data_left(msg));
+			psize = min_t(size_t, psize, copy_limit);
+		}
 		total_ts = psize + frag_truesize;
 
 		if (!sk_wmem_schedule(sk, total_ts))
-			goto wait_for_memory;
+			goto drop_page;
 
-		ret = do_copy_data_nocache(sk, psize, &msg->msg_iter,
-					   page_address(dfrag->page) + offset);
-		if (ret)
-			goto do_error;
+		if (!page) {
+			ret = do_copy_data_nocache(sk, psize, &msg->msg_iter,
+						   page_address(dfrag->page) + offset);
+			if (ret)
+				goto do_error;
+		}
 
 		/* data successfully copied into the write queue */
 		sk_forward_alloc_add(sk, -total_ts);
 		copied += psize;
 		dfrag->data_len += psize;
-		frag_truesize += psize;
-		if (test_bit(MPTCP_ZEROCOPY_TX, &msk->flags))
-			pfrag->offset += psize;
-		else
+		if (!page)
+			frag_truesize += psize;
+		if (test_bit(MPTCP_ZEROCOPY_TX, &msk->flags)) {
+			if (!page)
+				pfrag->offset += psize;
+		} else {
 			pfrag->offset += frag_truesize;
+		}
 		WRITE_ONCE(msk->write_seq, msk->write_seq + psize);
 
 		/* charge data on mptcp pending queue to the msk socket
 		 * Note: we charge such data both to sk and ssk
 		 */
-		sk_wmem_queued_add(sk, frag_truesize);
+		sk_wmem_queued_add(sk, total_ts);
 		if (!dfrag_collapsed) {
-			get_page(dfrag->page);
+			if (!page || !test_bit(MPTCP_ZEROCOPY_TX, &msk->flags))
+				get_page(pfrag->page);
 			list_add_tail(&dfrag->list, &msk->rtx_queue);
 			if (!msk->first_pending)
 				msk->first_pending = dfrag;
@@ -2566,6 +2651,13 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 			 !dfrag_collapsed);
 
 		continue;
+
+drop_page:
+		if (page) {
+			iov_iter_revert(&msg->msg_iter, psize);
+			put_page(page);
+		}
+		goto wait_for_memory;
 
 wait_for_memory:
 		sk_set_nospace(sk);
