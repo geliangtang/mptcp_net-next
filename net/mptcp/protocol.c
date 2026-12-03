@@ -496,6 +496,7 @@ static bool __mptcp_move_skb(struct sock *sk, struct sk_buff *skb)
 		__mptcp_sync_rcv_sequence(sk);
 
 	if (unlikely(mptcp_post_data_fin(sk, skb))) {
+		MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_DATAFINDROP);
 		mptcp_drop(sk, skb);
 		return false;
 	}
@@ -947,6 +948,7 @@ static bool __mptcp_ofo_queue(struct mptcp_sock *msk)
 
 		/* The DATA_FIN may have arrived after this skb was queued. */
 		if (unlikely(mptcp_post_data_fin(sk, skb))) {
+			MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_DATAFINDROP);
 			mptcp_drop(sk, skb);
 			continue;
 		}
