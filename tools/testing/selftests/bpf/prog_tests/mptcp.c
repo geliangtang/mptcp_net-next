@@ -3,6 +3,7 @@
 /* Copyright (c) 2022, SUSE. */
 
 #include <linux/const.h>
+#include <linux/mptcp.h>
 #include <netinet/in.h>
 #include <linux/tls.h>
 #include <test_progs.h>
@@ -18,6 +19,7 @@
 #include "mptcp_bpf_first.skel.h"
 #include "mptcp_bpf_bkup.skel.h"
 #include "mptcp_bpf_rr.skel.h"
+#include "progs/mptcp_red.h"
 #include "mptcp_bpf_red.skel.h"
 #include "mptcp_bpf_burst.skel.h"
 
@@ -1094,17 +1096,138 @@ static void test_rr(void)
 	mptcp_bpf_rr__destroy(skel);
 }
 
+static bool red_subflows_ready(int fd)
+{
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		struct {
+			struct mptcp_subflow_data hdr;
+			struct tcp_info tcp[2];
+		} info = {
+			.hdr.size_subflow_data = sizeof(info.hdr),
+			.hdr.size_user = sizeof(info.tcp[0]),
+		};
+		socklen_t len = sizeof(info);
+		int err;
+
+		err = getsockopt(fd, SOL_MPTCP, MPTCP_TCPINFO, &info, &len);
+		if (!ASSERT_OK(err, "subflow TCP states"))
+			return false;
+		if (info.hdr.num_subflows == 2 &&
+		    info.tcp[0].tcpi_state == TCP_ESTABLISHED &&
+		    info.tcp[1].tcpi_state == TCP_ESTABLISHED)
+			return ASSERT_NEQ(info.tcp[0].tcpi_snd_mss,
+					  info.tcp[1].tcpi_snd_mss, "path MSS");
+		usleep(50000);
+	}
+	return false;
+}
+
+static void check_red_mappings(struct mptcp_bpf_red *skel, int server_fd,
+			       const struct mptcp_info *before, __u32 size,
+			       bool redundant)
+{
+	struct mptcp_bpf_red__bss *bss = skel->bss;
+	int fd = bpf_map__fd(skel->maps.mappings);
+	__u32 covered = 0, ssn = 1, initial, joined;
+	__u64 mapped;
+	__u64 min_bytes, max_bytes, retrans;
+	struct mptcp_info info;
+	socklen_t len = sizeof(info);
+	int i, err, pending;
+
+	/* Once the whole payload is DATA_ACKed, the sender cannot reinject
+	 * it again. Read its final count of retransmitted DSN bytes.
+	 */
+	for (i = 0; i < 100; i++) {
+		err = ioctl(server_fd, SIOCOUTQ, &pending);
+		if (!ASSERT_OK(err, "sender output queue"))
+			return;
+		if (!pending)
+			break;
+		usleep(50000);
+	}
+	if (!ASSERT_EQ(pending, 0, "payload DATA_ACKed"))
+		return;
+	err = getsockopt(server_fd, SOL_MPTCP, MPTCP_INFO, &info, &len);
+	if (!ASSERT_OK(err, "final sender info"))
+		return;
+	retrans = info.mptcpi_bytes_retrans - before->mptcpi_bytes_retrans;
+
+	/* The scheduler selects both paths for reinjection. With RED on,
+	 * each gets the full range. With RED off, ordinary retransmission
+	 * accounts the largest successful copy across the selected paths.
+	 */
+	min_bytes = redundant ? 2 * (size + retrans) : size + retrans;
+	max_bytes = redundant ? min_bytes : min_bytes + retrans;
+	for (i = 0; i < 100; i++) {
+		initial = READ_ONCE(bss->bytes[0]);
+		joined = READ_ONCE(bss->bytes[1]);
+		mapped = (__u64)initial + joined;
+		if (mapped >= max_bytes)
+			break;
+		usleep(50000);
+	}
+
+	if (!ASSERT_FALSE(bss->bad_mapping, "DSS recording"))
+		return;
+	CHECK(mapped < min_bytes || mapped > max_bytes, "DSS accounting",
+	      "initial %u JOIN %u payload %u retrans %llu RED %d\n",
+	      initial, joined, size, retrans, redundant);
+	if (!redundant)
+		return;
+
+	ASSERT_EQ(initial, size + retrans, "initial mapped bytes");
+	ASSERT_EQ(joined, size + retrans, "JOIN mapped bytes");
+
+	/* Walk every transmission in subflow sequence order, including any
+	 * reinjection at a new SSN. Only a new DSN advances payload coverage.
+	 */
+	while (ssn - 1 < initial || ssn - 1 < joined) {
+		struct red_mapping first, join;
+		__u64 key = ssn, offset;
+
+		err = bpf_map_lookup_elem(fd, &key, &first);
+		if (CHECK(err, "initial DSS", "missing SSN %u\n", ssn))
+			return;
+		key |= 1ULL << 32;
+		err = bpf_map_lookup_elem(fd, &key, &join);
+		if (CHECK(err, "JOIN DSS", "missing SSN %u\n", ssn))
+			return;
+		if (CHECK(first.data_seq != join.data_seq ||
+			  first.data_len != join.data_len, "DSS pair",
+			  "SSN %u initial (%llu, %u) JOIN (%llu, %u)\n", ssn,
+			  first.data_seq, first.data_len,
+			  join.data_seq, join.data_len))
+			return;
+		offset = first.data_seq - before->mptcpi_write_seq;
+		if (!ASSERT_LE(offset, covered, "no DSN gap") ||
+		    !ASSERT_GT(first.data_len, 0, "nonempty mapping") ||
+		    !ASSERT_LE(first.data_len, size - offset, "payload range"))
+			return;
+		if (offset == covered)
+			covered += first.data_len;
+		else if (!ASSERT_LE(offset + first.data_len, covered,
+				    "previously sent range"))
+			return;
+		ssn += first.data_len;
+	}
+	ASSERT_EQ(covered, size, "complete DSN coverage");
+}
+
 static void run_red(bool redundant)
 {
-	__u32 key = 0, next_key, subflow_ids[16];
+	char tx[32771], rx[sizeof(tx)];
+	const size_t sizes[] = { 17, 16381, sizeof(tx) };
+	int listen_fd, client_fd, server_fd;
+	struct mptcp_info info;
+	socklen_t len = sizeof(info);
 	struct mptcp_bpf_red *skel;
-	struct bpf_link *link;
 	struct netns_obj *netns;
-	int server_fd, client_fd;
-	__u64 map_seqs[16], map_offs[16], norm[16];
-	bool all_equal = true;
-	int i, count = 0;
-	int map_fd, off_fd, err;
+	__u32 total = 0;
+	size_t i, j;
+	int err;
 
 	skel = mptcp_bpf_red__open();
 	if (!ASSERT_OK_PTR(skel, "open: red"))
@@ -1113,80 +1236,67 @@ static void run_red(bool redundant)
 	if (!redundant)
 		skel->struct_ops.red->flags = 0;
 
-	if (!ASSERT_OK(mptcp_bpf_red__load(skel), "load: red"))
-		goto skel_destroy;
-
-	link = bpf_map__attach_struct_ops(skel->maps.red);
-	if (!ASSERT_OK_PTR(link, "attach_struct_ops"))
+	if (!ASSERT_OK(mptcp_bpf_red__load(skel), "load: red") ||
+	    !ASSERT_OK(mptcp_bpf_red__attach(skel), "attach: red"))
 		goto skel_destroy;
 
 	netns = netns_new(NS_TEST, true);
 	if (!ASSERT_OK_PTR(netns, "netns_new: red"))
-		goto link_destroy;
+		goto skel_destroy;
 
-	err = sched_init("subflow", "bpf_red");
-	if (!ASSERT_OK(err, "sched_init"))
+	if (!ASSERT_OK(sched_init("subflow", "bpf_red"), "sched_init"))
 		goto out;
 
-	server_fd = start_mptcp_server(AF_INET, ADDR_1, PORT_1, 0);
-	if (!ASSERT_OK_FD(server_fd, "start_mptcp_server"))
-		goto out;
+	/* Make the JOIN path segment at a different MSS. */
+	SYS(out, "ip link set dev lo gso_max_segs 1");
+	SYS(out, "ip route replace local %s/32 table local dev lo mtu 1280",
+	    ADDR_2);
 
-	client_fd = connect_to_fd(server_fd, 0);
-	if (!ASSERT_OK_FD(client_fd, "connect_to_fd")) {
-		close(server_fd);
+	listen_fd = start_mptcp_server(AF_INET, ADDR_1, PORT_1, 0);
+	if (!ASSERT_OK_FD(listen_fd, "start_mptcp_server"))
 		goto out;
+	client_fd = connect_to_fd(listen_fd, 0);
+	if (!ASSERT_OK_FD(client_fd, "connect_to_fd"))
+		goto close_listener;
+	send_byte(client_fd);
+	server_fd = accept(listen_fd, NULL, NULL);
+	if (!ASSERT_OK_FD(server_fd, "accept"))
+		goto close_client;
+
+	if (!ASSERT_EQ(recv(server_fd, rx, 1, 0), 1, "handshake byte") ||
+	    !ASSERT_TRUE(red_subflows_ready(server_fd), "subflows ready"))
+		goto close_server;
+	err = getsockopt(server_fd, SOL_MPTCP, MPTCP_INFO, &info, &len);
+	if (!ASSERT_OK(err, "sender info"))
+		goto close_server;
+	skel->bss->token = info.mptcpi_token;
+
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		size_t size = sizes[i];
+		ssize_t n;
+
+		for (j = 0; j < size; j++)
+			tx[j] = (j * 37 + i) & 0xff;
+		n = send(server_fd, tx, size, 0);
+		if (!ASSERT_EQ(n, size, "send payload"))
+			goto close_server;
+		n = recv(client_fd, rx, size, MSG_WAITALL);
+		if (!ASSERT_EQ(n, size, "receive payload") ||
+		    !ASSERT_EQ(memcmp(tx, rx, size), 0, "payload"))
+			goto close_server;
+		total += size;
 	}
 
-	usleep(300000);
+	check_red_mappings(skel, server_fd, &info, total, redundant);
 
-	if (!ASSERT_OK(send_recv_data(server_fd, client_fd, total_bytes, NULL),
-		       "send_recv_data"))
-		goto close_fds;
-
-	map_fd = bpf_map__fd(skel->maps.red_snd_nxt);
-	off_fd = bpf_map__fd(skel->maps.red_offset);
-	while (bpf_map_get_next_key(map_fd, &key, &next_key) == 0) {
-		if (count >= 16)
-			break;
-		err = bpf_map_lookup_elem(map_fd, &next_key, &map_seqs[count]);
-		if (!ASSERT_OK(err, "bpf_map_lookup_elem"))
-			goto close_fds;
-		err = bpf_map_lookup_elem(off_fd, &next_key, &map_offs[count]);
-		if (!ASSERT_OK(err, "bpf_map_lookup_elem offset"))
-			goto close_fds;
-		norm[count] = map_seqs[count] - 1 + map_offs[count];
-		subflow_ids[count] = next_key;
-		key = next_key;
-		count++;
-	}
-
-	if (!ASSERT_GE(count, 2, "red: should have at least 2 subflows"))
-		goto close_fds;
-
-	for (i = 0; i < count; i++)
-		printf("red %s: subflow %u rel_write_seq %llu offset %llu norm %llu\n",
-		       redundant ? "on" : "off", subflow_ids[i],
-		       (unsigned long long)map_seqs[i],
-		       (unsigned long long)map_offs[i],
-		       (unsigned long long)norm[i]);
-
-	for (i = 1; i < count; i++)
-		if (norm[i] != norm[0])
-			all_equal = false;
-
-	if (redundant)
-		ASSERT_TRUE(all_equal, "red on: seq equal after offset");
-	else
-		ASSERT_FALSE(all_equal, "red off: seq differ after offset");
-
-close_fds:
-	close(client_fd);
+close_server:
 	close(server_fd);
+close_client:
+	close(client_fd);
+close_listener:
+	close(listen_fd);
 out:
 	netns_free(netns);
-link_destroy:
-	bpf_link__destroy(link);
 skel_destroy:
 	mptcp_bpf_red__destroy(skel);
 }

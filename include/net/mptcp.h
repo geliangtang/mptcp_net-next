@@ -104,6 +104,7 @@ struct mptcp_out_options {
 #define MPTCP_SCHED_MAX		128
 #define MPTCP_SCHED_BUF_MAX	(MPTCP_SCHED_NAME_MAX * MPTCP_SCHED_MAX)
 
+/* Queue the same DSS mapping on each selected active subflow. */
 #define MPTCP_SCHED_FLAG_REDUNDANT	BIT(0)
 
 struct mptcp_sched_ops {

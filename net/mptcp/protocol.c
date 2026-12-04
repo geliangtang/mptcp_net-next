@@ -1521,9 +1521,17 @@ static bool __mptcp_add_ext(struct sk_buff *skb, gfp_t gfp)
 	return true;
 }
 
-static struct sk_buff *__mptcp_do_alloc_tx_skb(struct sock *sk, gfp_t gfp, int node)
+static struct sk_buff *mptcp_alloc_skb(struct sock *sk, bool data_lock_held)
 {
+	gfp_t gfp = data_lock_held ? GFP_ATOMIC : sk->sk_allocation;
+	int node = NUMA_NO_NODE;
 	struct sk_buff *skb;
+
+	if (!data_lock_held) {
+		node = mptcp_sk_numa_node(sk);
+		if (node != NUMA_NO_NODE)
+			gfp |= __GFP_THISNODE;
+	}
 
 	skb = __alloc_skb(MAX_TCP_HEADER, gfp, SKB_ALLOC_FCLONE, node);
 	if (likely(skb)) {
@@ -1540,11 +1548,12 @@ static struct sk_buff *__mptcp_do_alloc_tx_skb(struct sock *sk, gfp_t gfp, int n
 	return NULL;
 }
 
-static struct sk_buff *__mptcp_alloc_tx_skb(struct sock *sk, struct sock *ssk, gfp_t gfp, int node)
+static struct sk_buff *mptcp_alloc_tx_skb(struct sock *sk, struct sock *ssk,
+					  bool data_lock_held)
 {
 	struct sk_buff *skb;
 
-	skb = __mptcp_do_alloc_tx_skb(sk, gfp, node);
+	skb = mptcp_alloc_skb(sk, data_lock_held);
 	if (!skb)
 		return NULL;
 
@@ -1559,20 +1568,6 @@ static struct sk_buff *__mptcp_alloc_tx_skb(struct sock *sk, struct sock *ssk, g
 
 	tcp_skb_entail(ssk, skb);
 	return skb;
-}
-
-static struct sk_buff *mptcp_alloc_tx_skb(struct sock *sk, struct sock *ssk, bool data_lock_held)
-{
-	gfp_t gfp = data_lock_held ? GFP_ATOMIC : sk->sk_allocation;
-	int node = NUMA_NO_NODE;
-
-	if (!data_lock_held) {
-		node = mptcp_sk_numa_node(sk);
-		if (node != NUMA_NO_NODE)
-			gfp |= __GFP_THISNODE;
-	}
-
-	return __mptcp_alloc_tx_skb(sk, ssk, gfp, node);
 }
 
 /* note: this always recompute the csum on the whole skb, even
@@ -1608,6 +1603,100 @@ static void mptcp_update_infinite_map(struct mptcp_sock *msk,
 
 #define MPTCP_MAX_GSO_SIZE (GSO_LEGACY_MAX_SIZE - (MAX_TCP_HEADER + 1))
 
+static void mptcp_send_mss(struct sock *ssk, struct mptcp_sendmsg_info *info)
+{
+	if (unlikely(ssk->sk_gso_max_size > MPTCP_MAX_GSO_SIZE))
+		ssk->sk_gso_max_size = MPTCP_MAX_GSO_SIZE;
+	info->mss_now = tcp_send_mss(ssk, &info->size_goal, info->flags);
+}
+
+/* The send queue holds a reference to the entire range in dfrag->page. */
+static void mptcp_skb_append_page(struct sock *ssk, struct sk_buff *skb,
+				  struct mptcp_data_frag *dfrag, int offset,
+				  int copy, bool can_coalesce)
+{
+	int i = skb_shinfo(skb)->nr_frags;
+	int truesize;
+
+	if (can_coalesce) {
+		skb_frag_size_add(&skb_shinfo(skb)->frags[i - 1], copy);
+	} else {
+		get_page(dfrag->page);
+		skb_fill_page_desc(skb, i, dfrag->page, offset, copy);
+		if (dfrag->ubuf && !skb_zcopy(skb)) {
+			skb_zcopy_set(skb, dfrag->ubuf, NULL);
+			if (ssk->sk_route_caps & NETIF_F_SG)
+				skb_shinfo(skb)->flags |= SKBFL_PURE_ZEROCOPY;
+		}
+	}
+
+	truesize = !can_coalesce && skb_zcopy_pure(skb) ? PAGE_SIZE : copy;
+	skb->len += copy;
+	skb->data_len += copy;
+	skb->truesize += truesize;
+	sk_wmem_queued_add(ssk, truesize);
+	if (!skb_zcopy_pure(skb))
+		sk_mem_charge(ssk, copy);
+}
+
+static int mptcp_finish_mapping(struct mptcp_sock *msk, struct sock *ssk,
+				struct sk_buff *skb, u64 data_seq, int copy,
+				bool reuse_skb, bool zero_window_probe)
+{
+	struct mptcp_subflow_context *subflow = mptcp_subflow_ctx(ssk);
+	struct mptcp_ext *mpext = mptcp_get_ext(skb);
+	struct tcp_sock *tp = tcp_sk(ssk);
+
+	WRITE_ONCE(tp->write_seq, tp->write_seq + copy);
+	TCP_SKB_CB(skb)->end_seq += copy;
+	tcp_skb_pcount_set(skb, 0);
+
+	/* old data mapped again: no fallback until acked with MPTCP opts */
+	if (unlikely(before64(data_seq, msk->snd_nxt))) {
+		subflow->old_data_end = tp->write_seq;
+		subflow->old_data_pending = 1;
+	}
+
+	/* on skb reuse we just need to update the DSS len */
+	if (reuse_skb) {
+		TCP_SKB_CB(skb)->tcp_flags &= ~TCPHDR_PSH;
+		mpext->data_len += copy;
+		goto out;
+	}
+
+	memset(mpext, 0, sizeof(*mpext));
+	mpext->data_seq = data_seq;
+	mpext->subflow_seq = subflow->rel_write_seq;
+	mpext->data_len = copy;
+	mpext->use_map = 1;
+	mpext->dsn64 = READ_ONCE(msk->dsn64);
+
+	pr_debug("data_seq=%llu subflow_seq=%u data_len=%u dsn64=%d\n",
+		 mpext->data_seq, mpext->subflow_seq, mpext->data_len,
+		 mpext->dsn64);
+
+	if (zero_window_probe) {
+		MPTCP_INC_STATS(sock_net(ssk), MPTCP_MIB_WINPROBE);
+		subflow->rel_write_seq += copy;
+		mpext->frozen = 1;
+		if (READ_ONCE(msk->csum_enabled))
+			mptcp_update_data_checksum(skb, copy);
+		tcp_push_pending_frames(ssk);
+		return 0;
+	}
+out:
+	if (READ_ONCE(msk->csum_enabled))
+		mptcp_update_data_checksum(skb, copy);
+
+	/* the infinite map implies a fallback: wait for old data acks */
+	if (subflow->send_infinite_map && !subflow->old_data_pending)
+		mptcp_update_infinite_map(msk, ssk, mpext);
+	trace_mptcp_sendmsg_frag(mpext);
+	subflow->rel_write_seq += copy;
+
+	return copy;
+}
+
 static int mptcp_sendmsg_frag(struct sock *sk, struct sock *ssk,
 			      struct mptcp_data_frag *dfrag,
 			      struct mptcp_sendmsg_info *info)
@@ -1624,7 +1713,6 @@ static int mptcp_sendmsg_frag(struct sock *sk, struct sock *ssk,
 	struct sk_buff *skb;
 	struct iov_iter from;
 	struct bio_vec bv;
-	size_t truesize;
 	size_t copy;
 	int avail;
 	bool zc;
@@ -1641,10 +1729,7 @@ static int mptcp_sendmsg_frag(struct sock *sk, struct sock *ssk,
 	if (unlikely(!__tcp_can_send(ssk)))
 		return -EAGAIN;
 
-	/* compute send limit */
-	if (unlikely(ssk->sk_gso_max_size > MPTCP_MAX_GSO_SIZE))
-		ssk->sk_gso_max_size = MPTCP_MAX_GSO_SIZE;
-	info->mss_now = tcp_send_mss(ssk, &info->size_goal, info->flags);
+	mptcp_send_mss(ssk, info);
 	copy = info->size_goal;
 
 	/* Once the infinite mapping is sent, the MSS no longer includes its DSS
@@ -1696,9 +1781,7 @@ alloc_skb:
 		if (!skb)
 			return -ENOMEM;
 
-		i = skb_shinfo(skb)->nr_frags;
 		reuse_skb = false;
-		mpext = mptcp_get_ext(skb);
 	}
 
 	/* Zero window and all data acked? Probe. */
@@ -1763,92 +1846,27 @@ alloc_skb:
 	if (dfrag->splice) {
 		bvec_set_page(&bv, dfrag->page, copy, offset);
 		iov_iter_bvec(&from, ITER_SOURCE, &bv, 1, copy);
-		i = skb_shinfo(skb)->nr_frags;
 		ret = skb_splice_from_iter(skb, &from, copy);
 		if (ret != copy) {
 			tcp_remove_empty_skb(ssk);
 			return ret < 0 ? ret : -EAGAIN;
 		}
-		can_coalesce = skb_shinfo(skb)->nr_frags == i;
-	} else if (can_coalesce) {
-		skb_frag_size_add(&skb_shinfo(skb)->frags[i - 1], copy);
-	} else {
-		get_page(dfrag->page);
-		skb_fill_page_desc(skb, i, dfrag->page, offset, copy);
-	}
-
-	if (!can_coalesce && dfrag->ubuf && !skb_zcopy(skb)) {
-		skb_zcopy_set(skb, dfrag->ubuf, NULL);
-		if (zc)
-			skb_shinfo(skb)->flags |= SKBFL_PURE_ZEROCOPY;
-	}
-
-	zc = skb_zcopy_pure(skb);
-
-	truesize = (!can_coalesce && zc) ? PAGE_SIZE : copy;
-	if (!dfrag->splice) {
-		skb->len += copy;
-		skb->data_len += copy;
-		skb->truesize += truesize;
-	}
-	sk_wmem_queued_add(ssk, truesize);
-	if (!zc)
+		sk_wmem_queued_add(ssk, copy);
 		sk_mem_charge(ssk, copy);
-	WRITE_ONCE(tp->write_seq, tp->write_seq + copy);
-	TCP_SKB_CB(skb)->end_seq += copy;
-	tcp_skb_pcount_set(skb, 0);
-
-	/* old data mapped again: no fallback until acked with MPTCP opts */
-	if (unlikely(before64(data_seq, msk->snd_nxt))) {
-		mptcp_subflow_ctx(ssk)->old_data_end = tp->write_seq;
-		mptcp_subflow_ctx(ssk)->old_data_pending = 1;
+	} else {
+		mptcp_skb_append_page(ssk, skb, dfrag, offset, copy,
+				      can_coalesce);
 	}
-
-	/* on skb reuse we just need to update the DSS len */
-	if (reuse_skb) {
-		TCP_SKB_CB(skb)->tcp_flags &= ~TCPHDR_PSH;
-		mpext->data_len += copy;
-		goto out;
-	}
-
-	memset(mpext, 0, sizeof(*mpext));
-	mpext->data_seq = data_seq;
-	mpext->subflow_seq = mptcp_subflow_ctx(ssk)->rel_write_seq;
-	mpext->data_len = copy;
-	mpext->use_map = 1;
-	mpext->dsn64 = READ_ONCE(msk->dsn64);
-
-	pr_debug("data_seq=%llu subflow_seq=%u data_len=%u dsn64=%d\n",
-		 mpext->data_seq, mpext->subflow_seq, mpext->data_len,
-		 mpext->dsn64);
-
-	if (zero_window_probe) {
-		MPTCP_INC_STATS(sock_net(ssk), MPTCP_MIB_WINPROBE);
-		mptcp_subflow_ctx(ssk)->rel_write_seq += copy;
-		mpext->frozen = 1;
-		if (READ_ONCE(msk->csum_enabled))
-			mptcp_update_data_checksum(skb, copy);
-		tcp_push_pending_frames(ssk);
-		return 0;
-	}
-out:
-	if (READ_ONCE(msk->csum_enabled))
-		mptcp_update_data_checksum(skb, copy);
-
-	/* the infinite map implies a fallback: wait for old data acks */
-	if (mptcp_subflow_ctx(ssk)->send_infinite_map &&
-	    !mptcp_subflow_ctx(ssk)->old_data_pending)
-		mptcp_update_infinite_map(msk, ssk, mpext);
-	trace_mptcp_sendmsg_frag(mpext);
-	mptcp_subflow_ctx(ssk)->rel_write_seq += copy;
 
 	/* if this is the last chunk of a dfrag with MSG_EOR set,
 	 * mark the skb to prevent coalescing with subsequent data.
 	 */
-	if (dfrag->eor && info->sent + copy >= dfrag->data_len)
+	if (dfrag->eor && !zero_window_probe &&
+	    info->sent + copy >= dfrag->data_len)
 		TCP_SKB_CB(skb)->eor = 1;
 
-	return copy;
+	return mptcp_finish_mapping(msk, ssk, skb, data_seq, copy, reuse_skb,
+				    zero_window_probe);
 }
 
 #define MPTCP_SEND_BURST_SIZE		((1 << 16) - \
@@ -1993,7 +2011,8 @@ static void mptcp_update_post_push(struct mptcp_sock *msk,
 
 	dfrag->already_sent += sent;
 
-	msk->snd_burst -= sent;
+	if (msk->snd_burst > 0)
+		msk->snd_burst -= sent;
 
 	snd_nxt_new += dfrag->already_sent;
 
@@ -2022,8 +2041,7 @@ void mptcp_check_and_set_pending(struct sock *sk)
 }
 
 static int __subflow_push_pending(struct sock *sk, struct sock *ssk,
-				  struct mptcp_sendmsg_info *info,
-				  bool commit, u32 chunk)
+				  struct mptcp_sendmsg_info *info)
 {
 	struct mptcp_sock *msk = mptcp_sk(sk);
 	struct mptcp_data_frag *dfrag;
@@ -2031,10 +2049,8 @@ static int __subflow_push_pending(struct sock *sk, struct sock *ssk,
 
 	while ((dfrag = mptcp_send_head(sk))) {
 		info->sent = dfrag->already_sent;
+		info->limit = dfrag->data_len;
 		len = dfrag->data_len - dfrag->already_sent;
-		if (chunk)
-			len = min_t(u32, len, chunk);
-		info->limit = dfrag->already_sent + len;
 		while (len > 0) {
 			int ret = 0;
 
@@ -2048,13 +2064,9 @@ static int __subflow_push_pending(struct sock *sk, struct sock *ssk,
 			copied += ret;
 			len -= ret;
 
-			if (commit)
-				mptcp_update_post_push(msk, dfrag, ret);
+			mptcp_update_post_push(msk, dfrag, ret);
 		}
-		if (commit)
-			msk->first_pending = mptcp_send_next(sk);
-		else
-			break;
+		msk->first_pending = mptcp_send_next(sk);
 
 		if (msk->snd_burst <= 0 ||
 		    !sk_stream_memory_free(ssk) ||
@@ -2072,63 +2084,145 @@ out:
 	return err;
 }
 
-static int __mptcp_push_pending_red(struct sock *sk, struct sock *locked_ssk,
-				    struct mptcp_sendmsg_info *info)
+/* Once a JOIN has completed, fallback is disabled and multiple selected
+ * subflows may need a copy. Before that, the initial subflow uses the
+ * normal send path, including MP_CAPABLE and infinite mappings.
+ */
+static bool mptcp_replicate(const struct mptcp_sock *msk)
+{
+	return msk->sched && (msk->sched->flags & MPTCP_SCHED_FLAG_REDUNDANT) &&
+	       test_bit(MPTCP_JOINED, &msk->flags);
+}
+
+struct mptcp_replica {
+	struct sock *ssk;
+	int charge;
+	int mss_now;
+	int size_goal;
+};
+
+static int mptcp_prepare_replica(struct sock *sk, struct sock *ssk,
+				 struct sk_buff_head *batch, int len,
+				 struct mptcp_sendmsg_info *info)
+{
+	struct mptcp_replica *replica;
+	struct sk_buff *skb;
+	int charge;
+
+	if (!sk_stream_memory_free(ssk))
+		return 0;
+
+	mptcp_send_mss(ssk, info);
+	len = min(len, info->size_goal);
+	skb = mptcp_alloc_skb(sk, false);
+	if (!skb)
+		return 0;
+
+	charge = tcp_wmem_schedule(ssk, skb->truesize + len);
+	len = min(len, charge - (int)skb->truesize);
+	if (len <= 0) {
+		tcp_skb_tsorted_anchor_cleanup(skb);
+		kfree_skb(skb);
+		return 0;
+	}
+
+	/* Keep the reservation across release_sock(), which can reclaim
+	 * unused forward allocation. tcp_skb_entail() takes it over later.
+	 */
+	sk_mem_charge(ssk, charge);
+	BUILD_BUG_ON(sizeof(*replica) > sizeof(skb->cb));
+	replica = (struct mptcp_replica *)skb->cb;
+	replica->ssk = ssk;
+	replica->charge = charge;
+	replica->mss_now = info->mss_now;
+	replica->size_goal = info->size_goal;
+	__skb_queue_tail(batch, skb);
+	return len;
+}
+
+/* Reserve a fresh skb on every selected live subflow before publishing any
+ * mapping. Each reservation may reduce len. No copy can escape with an
+ * earlier, larger length if a later subflow runs out of memory.
+ */
+static int mptcp_push_replicas(struct sock *sk, struct mptcp_data_frag *dfrag,
+			       struct mptcp_sendmsg_info *info, bool retrans)
 {
 	struct mptcp_sock *msk = mptcp_sk(sk);
+	u64 data_seq = dfrag->data_seq + info->sent;
 	struct mptcp_subflow_context *subflow;
-	struct mptcp_data_frag *dfrag;
-	struct sock *ssk;
-	int chunk, room, ret, min_ret;
+	u64 wnd_end = mptcp_wnd_end(msk);
+	int len = max(0, info->limit - info->sent);
+	struct sk_buff_head batch;
+	struct sk_buff *skb;
+	bool probe, sent = false;
 
-	dfrag = mptcp_send_head(sk);
-	if (!dfrag)
-		return 0;
+	probe = len && !retrans && data_seq == wnd_end &&
+		data_seq == msk->snd_nxt && data_seq == READ_ONCE(msk->snd_una);
+	if (probe) {
+		len = 1;
+		data_seq--;
+	} else if (after64(wnd_end, data_seq)) {
+		len = min_t(u64, len, wnd_end - data_seq);
+	} else {
+		len = 0;
+	}
 
-	mptcp_for_each_subflow(msk, subflow)
+	__skb_queue_head_init(&batch);
+	mptcp_for_each_subflow(msk, subflow) {
+		struct sock *ssk = mptcp_subflow_tcp_sock(subflow);
+
+		if (!READ_ONCE(subflow->scheduled))
+			continue;
 		mptcp_subflow_set_scheduled(subflow, false);
-
-	chunk = dfrag->data_len - dfrag->already_sent;
-	chunk = (int)min_t(u64, (u64)chunk, mptcp_wnd_end(msk) - msk->snd_nxt);
-
-	mptcp_for_each_subflow(msk, subflow) {
-		if (!mptcp_subflow_active(subflow))
+		if (!len || !mptcp_subflow_active(subflow))
 			continue;
-		room = sk_stream_wspace(mptcp_subflow_tcp_sock(subflow)) / 2;
-		if (room < chunk)
-			chunk = room;
+
+		lock_sock(ssk);
+		if (probe && !tcp_rtx_and_write_queues_empty(ssk))
+			len = 0;
+		else
+			len = mptcp_prepare_replica(sk, ssk, &batch, len, info);
+		release_sock(ssk);
 	}
 
-	if (chunk <= 0)
-		return 0;
+	while ((skb = __skb_dequeue(&batch))) {
+		struct mptcp_replica replica = *(struct mptcp_replica *)skb->cb;
+		struct sock *ssk = replica.ssk;
 
-	min_ret = chunk;
-	mptcp_for_each_subflow(msk, subflow) {
-		if (!mptcp_subflow_active(subflow))
-			continue;
-		ssk = mptcp_subflow_tcp_sock(subflow);
-		if (ssk != locked_ssk)
-			lock_sock(ssk);
-
-		ret = __subflow_push_pending(sk, ssk, info, false, chunk);
-		if (ret < min_ret)
-			min_ret = ret;
-		if (ret > 0)
-			tcp_push(ssk, 0, info->mss_now, tcp_sk(ssk)->nonagle,
-				 info->size_goal);
-
-		if (ssk != locked_ssk)
+		lock_sock(ssk);
+		if (!len || !__tcp_can_send(ssk)) {
+			sk_mem_uncharge(ssk, replica.charge);
+			tcp_skb_tsorted_anchor_cleanup(skb);
+			kfree_skb(skb);
 			release_sock(ssk);
+			continue;
+		}
+
+		if (!probe)
+			mptcp_check_allowed_size(msk, ssk, data_seq, len);
+		if (sk_has_account(ssk))
+			sk_forward_alloc_add(ssk, replica.charge);
+		memset(skb->cb, 0, sizeof(skb->cb));
+		tcp_skb_entail(ssk, skb);
+		mptcp_skb_append_page(ssk, skb, dfrag,
+				      dfrag->offset + info->sent, len, false);
+		TCP_SKB_CB(skb)->eor = 1;
+		mptcp_finish_mapping(msk, ssk, skb, data_seq, len, false,
+				     probe);
+		if (!probe) {
+			if (retrans)
+				MPTCP_INC_STATS(sock_net(sk),
+						MPTCP_MIB_RETRANSSEGS);
+			else if (!sent)
+				mptcp_update_post_push(msk, dfrag, len);
+			tcp_push(ssk, 0, replica.mss_now, tcp_sk(ssk)->nonagle,
+				 replica.size_goal);
+			sent = true;
+		}
+		release_sock(ssk);
 	}
 
-	if (min_ret > 0) {
-		mptcp_update_post_push(msk, dfrag, min_ret);
-		if (dfrag->already_sent == dfrag->data_len)
-			msk->first_pending = mptcp_send_next(sk);
-		mptcp_set_timeout(sk);
-	}
-
-	return min_ret;
+	return sent ? len : 0;
 }
 
 void __mptcp_push_pending(struct sock *sk, unsigned int flags,
@@ -2142,27 +2236,35 @@ void __mptcp_push_pending(struct sock *sk, unsigned int flags,
 	};
 	bool copied = false;
 	int push_count = 1;
-	bool redundant;
-	int ret;
 
 	while (mptcp_send_head(sk) && (push_count > 0)) {
 		struct mptcp_subflow_context *subflow;
+		int ret = 0;
 
 		if (mptcp_sched_get_send(msk))
 			break;
 
-		redundant = msk->sched &&
-			    (msk->sched->flags & MPTCP_SCHED_FLAG_REDUNDANT);
-		push_count = 0;
+		if (mptcp_replicate(msk)) {
+			struct mptcp_data_frag *dfrag = mptcp_send_head(sk);
 
-		if (redundant) {
-			ret = __mptcp_push_pending_red(sk, NULL, &info);
-			if (ret > 0) {
-				copied = true;
-				push_count = 1;
+			if (ssk) {
+				mptcp_push_release(ssk, &info);
+				ssk = NULL;
 			}
+			info.sent = dfrag->already_sent;
+			info.limit = dfrag->data_len;
+			if (!mptcp_push_replicas(sk, dfrag, &info, false))
+				break;
+
+			if (dfrag->already_sent == dfrag->data_len)
+				msk->first_pending = mptcp_send_next(sk);
+			msk->last_data_sent = tcp_jiffies32;
+			mptcp_set_timeout(sk);
+			copied = true;
 			continue;
 		}
+
+		push_count = 0;
 
 		mptcp_for_each_subflow(msk, subflow) {
 			if (READ_ONCE(subflow->scheduled)) {
@@ -2186,7 +2288,7 @@ void __mptcp_push_pending(struct sock *sk, unsigned int flags,
 
 				push_count++;
 
-				ret = __subflow_push_pending(sk, ssk, &info, true, 0);
+				ret = __subflow_push_pending(sk, ssk, &info);
 				if (ret <= 0) {
 					if (ret != -EAGAIN ||
 					    (1 << ssk->sk_state) &
@@ -2216,29 +2318,29 @@ static void __mptcp_subflow_push_pending(struct sock *sk, struct sock *ssk, bool
 	struct mptcp_sendmsg_info info = {
 		.data_lock_held = true,
 	};
-	bool keep_pushing = true, is_redundant;
+	bool keep_pushing = true;
 	struct sock *xmit_ssk;
 	int copied = 0;
+
+	/* release_cb drains this bit in process context with the msk owned. */
+	if (mptcp_send_head(sk) && msk->sched &&
+	    (msk->sched->flags & MPTCP_SCHED_FLAG_REDUNDANT)) {
+		__set_bit(MPTCP_PUSH_PENDING, &msk->cb_flags);
+		mptcp_schedule_work(sk);
+		return;
+	}
 
 	info.flags = 0;
 	while (mptcp_send_head(sk) && keep_pushing) {
 		struct mptcp_subflow_context *subflow = mptcp_subflow_ctx(ssk);
 		int ret = 0;
 
-		is_redundant = msk->sched &&
-			       (msk->sched->flags & MPTCP_SCHED_FLAG_REDUNDANT);
-		if (is_redundant) {
-			__set_bit(MPTCP_PUSH_PENDING, &msk->cb_flags);
-			mptcp_schedule_work(sk);
-			goto out;
-		}
-
 		/* check for a different subflow usage only after
 		 * spooling the first chunk of data
 		 */
 		if (first) {
 			mptcp_subflow_set_scheduled(subflow, false);
-			ret = __subflow_push_pending(sk, ssk, &info, true, 0);
+			ret = __subflow_push_pending(sk, ssk, &info);
 			first = false;
 			if (ret <= 0)
 				break;
@@ -2251,7 +2353,7 @@ static void __mptcp_subflow_push_pending(struct sock *sk, struct sock *ssk, bool
 
 		if (READ_ONCE(subflow->scheduled)) {
 			mptcp_subflow_set_scheduled(subflow, false);
-			ret = __subflow_push_pending(sk, ssk, &info, true, 0);
+			ret = __subflow_push_pending(sk, ssk, &info);
 			if (ret <= 0)
 				keep_pushing = false;
 			else
@@ -2271,7 +2373,7 @@ static void __mptcp_subflow_push_pending(struct sock *sk, struct sock *ssk, bool
 	}
 
 out:
-	/* __mptcp_alloc_tx_skb could have released some wmem and we are
+	/* mptcp_alloc_tx_skb could have released some wmem and we are
 	 * not going to flush it via release_sock()
 	 */
 	if (copied) {
@@ -3698,72 +3800,20 @@ static int __mptcp_push_retrans(struct sock *sk, struct mptcp_data_frag *dfrag,
 	struct mptcp_sendmsg_info info = { .data_lock_held = true, };
 	struct mptcp_sock *msk = mptcp_sk(sk);
 	struct mptcp_subflow_context *subflow;
-	int ret, len = 0, chunk, room, min_ret, copied;
-	bool is_redundant;
 	struct sock *ssk;
-	u16 offset, limit;
+	int ret, len = 0;
 
-	is_redundant = msk->sched &&
-		       (msk->sched->flags & MPTCP_SCHED_FLAG_REDUNDANT);
-	if (is_redundant) {
-		offset = sent_seq - dfrag->data_seq;
-		limit = READ_ONCE(msk->csum_enabled) ? dfrag->data_len :
-						       dfrag->already_sent;
-		chunk = limit - offset;
-		mptcp_for_each_subflow(msk, subflow) {
-			if (!mptcp_subflow_active(subflow))
-				continue;
-			room = sk_stream_wspace(mptcp_subflow_tcp_sock(subflow)) / 2;
-			if (room < chunk)
-				chunk = room;
-		}
-		if (chunk <= 0)
-			return 0;
-
-		min_ret = chunk;
-		mptcp_for_each_subflow(msk, subflow) {
-			if (!mptcp_subflow_active(subflow))
-				continue;
-			ssk = mptcp_subflow_tcp_sock(subflow);
-			lock_sock(ssk);
-
-			info.sent = offset;
-			info.limit = offset + chunk;
-			copied = 0;
-
-			spin_lock_bh(&msk->fallback_lock);
-			if (__mptcp_check_fallback(msk) || !msk->allow_subflows) {
-				spin_unlock_bh(&msk->fallback_lock);
-				release_sock(ssk);
-				return -1;
-			}
-
-			while (info.sent < info.limit) {
-				ret = mptcp_sendmsg_frag(sk, ssk, dfrag, &info);
-				if (ret <= 0)
-					break;
-				MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_RETRANSSEGS);
-				copied += ret;
-				info.sent += ret;
-			}
-			if (copied) {
-				tcp_push(ssk, 0, info.mss_now, tcp_sk(ssk)->nonagle,
-					 info.size_goal);
-				msk->allow_infinite_fallback = false;
-			}
-			spin_unlock_bh(&msk->fallback_lock);
-
-			if (copied < min_ret)
-				min_ret = copied;
-			release_sock(ssk);
-		}
-		return min_ret;
+	if (mptcp_replicate(msk)) {
+		info.sent = sent_seq - dfrag->data_seq;
+		/* New data gets its own round on all scheduled subflows. */
+		info.limit = dfrag->already_sent;
+		return mptcp_push_replicas(sk, dfrag, &info, true);
 	}
 
 	mptcp_for_each_subflow(msk, subflow) {
 		if (READ_ONCE(subflow->scheduled)) {
-			offset = sent_seq - dfrag->data_seq;
-			copied = 0;
+			u16 offset = sent_seq - dfrag->data_seq;
+			u16 copied = 0;
 
 			mptcp_subflow_set_scheduled(subflow, false);
 
@@ -4045,10 +4095,6 @@ static void mptcp_worker(struct work_struct *work)
 	mptcp_check_fastclose(msk);
 
 	mptcp_pm_worker(msk);
-
-	if (msk->sched && (msk->sched->flags & MPTCP_SCHED_FLAG_REDUNDANT) &&
-	    test_and_clear_bit(MPTCP_PUSH_PENDING, &msk->cb_flags))
-		__mptcp_push_pending(sk, 0, 0);
 
 	mptcp_check_send_data_fin(sk);
 	mptcp_check_data_fin_ack(sk);
