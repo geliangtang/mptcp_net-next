@@ -5,4 +5,8 @@ mptcp_inq
 mptcp_sockopt
 msg_zerocopy
 pm_nl_ctl
+restore_ipv4
+restore_ipv6
+restore_mptcp_ipv4
+restore_mptcp_ipv6
 *.pcap
