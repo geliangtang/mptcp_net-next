@@ -1147,7 +1147,7 @@ static void ack_update_msk(struct mptcp_sock *msk,
 	u64 new_wnd_end, new_snd_una, old_snd_una;
 	u32 win = ntohs(tcp_hdr(skb)->window);
 	struct sock *sk = (struct sock *)msk;
-	u64 snd_nxt;
+	u64 snd_nxt, wnd_end;
 
 	mptcp_data_lock(sk);
 
@@ -1173,11 +1173,14 @@ static void ack_update_msk(struct mptcp_sock *msk,
 		win <<= tcp_sk(ssk)->rx_opt.snd_wscale;
 	new_wnd_end = new_snd_una + win;
 
-	if (after64(new_wnd_end, msk->wnd_end))
-		WRITE_ONCE(msk->wnd_end, new_wnd_end);
+	wnd_end = atomic64_read(&msk->wnd_end);
+	if (after64(new_wnd_end, wnd_end)) {
+		wnd_end = new_wnd_end;
+		atomic64_set(&msk->wnd_end, wnd_end);
+	}
 
 	/* this assumes mptcp_incoming_options() is invoked after tcp_ack() */
-	if (after64(msk->wnd_end, snd_nxt))
+	if (after64(wnd_end, snd_nxt))
 		__mptcp_check_push(sk, ssk);
 
 	if (after64(new_snd_una, old_snd_una)) {
@@ -1189,7 +1192,7 @@ static void ack_update_msk(struct mptcp_sock *msk,
 
 	trace_ack_update_msk(mp_opt->data_ack,
 			     old_snd_una, new_snd_una,
-			     new_wnd_end, READ_ONCE(msk->wnd_end));
+			     new_wnd_end, atomic64_read(&msk->wnd_end));
 }
 
 bool mptcp_update_rcv_data_fin(struct mptcp_sock *msk, u64 data_fin_seq, bool use_64bit)
