@@ -321,7 +321,7 @@ struct mptcp_sock {
 						 */
 	u64		bytes_acked;
 	u64		snd_una;
-	u64		wnd_end;
+	atomic64_t	wnd_end;
 	u32		last_data_sent;
 	u32		last_data_recv;
 	u32		last_ack_recv;
