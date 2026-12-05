@@ -1348,15 +1348,6 @@ static void dfrag_uncharge(struct sock *sk, int len)
 	sk_wmem_queued_add(sk, -len);
 }
 
-/* The zerocopy receive layout keeps copy dfrag metadata out of the page. */
-static void mptcp_free_copy_dfrag(struct mptcp_data_frag *dfrag)
-{
-	unsigned long start = (unsigned long)page_to_virt(dfrag->page);
-
-	if ((unsigned long)dfrag - start >= page_size(dfrag->page))
-		kfree(dfrag);
-}
-
 static void dfrag_clear(struct sock *sk, struct mptcp_data_frag *dfrag)
 {
 	int len = dfrag->data_len + dfrag->overhead;
@@ -1375,10 +1366,8 @@ static void dfrag_clear(struct sock *sk, struct mptcp_data_frag *dfrag)
 	}
 	page = dfrag->page;
 	dfrag_uncharge(sk, len);
-	if (dfrag->splice)
+	if (!dfrag->in_page_frag)
 		kfree(dfrag);
-	else
-		mptcp_free_copy_dfrag(dfrag);
 	put_page(page);
 }
 
@@ -1520,12 +1509,14 @@ mptcp_carve_data_frag(const struct mptcp_sock *msk, struct page_frag *pfrag)
 		dfrag = kmalloc_obj(*dfrag, GFP_ATOMIC | __GFP_NOWARN);
 		if (unlikely(!dfrag))
 			return NULL;
+		dfrag->in_page_frag = 0;
 		dfrag->overhead = sizeof(*dfrag);
 		dfrag->offset = pfrag->offset;
 	} else {
 		orig_offset = pfrag->offset;
 		offset = ALIGN(orig_offset, sizeof(long));
 		dfrag = page_to_virt(pfrag->page) + offset;
+		dfrag->in_page_frag = 1;
 		dfrag->overhead = offset - orig_offset + sizeof(*dfrag);
 		dfrag->offset = offset + sizeof(*dfrag);
 	}
@@ -2800,16 +2791,16 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 		total_ts = psize + frag_truesize;
 
 		if (!sk_wmem_schedule(sk, total_ts)) {
-			if (!dfrag_collapsed)
-				mptcp_free_copy_dfrag(dfrag);
+			if (!dfrag_collapsed && !dfrag->in_page_frag)
+				kfree(dfrag);
 			goto wait_for_memory;
 		}
 
 		ret = do_copy_data_nocache(sk, psize, &msg->msg_iter,
 					   page_address(dfrag->page) + offset);
 		if (ret) {
-			if (!dfrag_collapsed)
-				mptcp_free_copy_dfrag(dfrag);
+			if (!dfrag_collapsed && !dfrag->in_page_frag)
+				kfree(dfrag);
 			goto do_error;
 		}
 
@@ -2817,17 +2808,15 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 		sk_forward_alloc_add(sk, -total_ts);
 		copied += psize;
 		dfrag->data_len += psize;
-		frag_truesize += psize;
-		if (test_bit(MPTCP_ZEROCOPY_TX, &msk->flags))
-			pfrag->offset += psize;
-		else
+		pfrag->offset += psize;
+		if (dfrag->in_page_frag)
 			pfrag->offset += frag_truesize;
 		WRITE_ONCE(msk->write_seq, msk->write_seq + psize);
 
 		/* charge data on mptcp pending queue to the msk socket
 		 * Note: we charge such data both to sk and ssk
 		 */
-		sk_wmem_queued_add(sk, frag_truesize);
+		sk_wmem_queued_add(sk, total_ts);
 		if (!dfrag_collapsed) {
 			get_page(dfrag->page);
 			list_add_tail(&dfrag->list, &msk->rtx_queue);
