@@ -24,6 +24,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 
 #include <arpa/inet.h>
 
@@ -55,6 +56,7 @@ enum cfg_mode {
 	CFG_MODE_MMAP,
 	CFG_MODE_SENDFILE,
 	CFG_MODE_SPLICE,
+	CFG_MODE_SPLICE_PAGES,
 	CFG_MODE_ZEROCOPY,
 };
 
@@ -131,7 +133,8 @@ static void die_usage(void)
 	fprintf(stderr, "\t-j     -- add additional sleep at connection start and tear down "
 		"-- for MPJ tests\n");
 	fprintf(stderr, "\t-l     -- listens mode, accepts incoming connection\n");
-	fprintf(stderr, "\t-m [poll|mmap|sendfile|splice|zerocopy] -- use poll(default)/mmap+write/sendfile/splice/zerocopy\n");
+	fprintf(stderr, "\t-m mode -- select I/O mode (default: poll)\n"
+		"\t           poll, mmap, sendfile, splice, splice_pages, zerocopy\n");
 	fprintf(stderr, "\t-M mark -- set socket packet mark\n");
 	fprintf(stderr, "\t-o option -- test sockopt <option>\n");
 	fprintf(stderr, "\t-p num -- use port num\n");
@@ -877,6 +880,81 @@ static int spool_buf(int fd, struct wstate *winfo)
 	return 0;
 }
 
+/* splice_to_socket() sets MSG_SPLICE_PAGES for the pipe's pages. */
+static int send_splice_pages(int outfd, char *data, size_t len)
+{
+	struct iovec iov = { .iov_base = data, .iov_len = len };
+	int pipefd[2], err = 1;
+
+	if (pipe(pipefd)) {
+		perror("pipe");
+		return 1;
+	}
+
+	while (iov.iov_len) {
+		ssize_t pending = vmsplice(pipefd[1], &iov, 1, 0);
+
+		if (pending < 0) {
+			if (errno == EINTR)
+				continue;
+			perror("vmsplice");
+			goto out;
+		}
+		if (!pending) {
+			fprintf(stderr, "vmsplice made no progress\n");
+			goto out;
+		}
+		iov.iov_base = (char *)iov.iov_base + pending;
+		iov.iov_len -= pending;
+
+		while (pending) {
+			ssize_t n = splice(pipefd[0], NULL, outfd, NULL,
+					   pending, 0);
+
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				perror("splice to socket");
+				goto out;
+			}
+			if (!n) {
+				fprintf(stderr, "unexpected EOF on pipe\n");
+				goto out;
+			}
+			pending -= n;
+		}
+	}
+	err = 0;
+out:
+	close(pipefd[0]);
+	close(pipefd[1]);
+	return err;
+}
+
+static int do_splice_pages(int infd, int outfd, unsigned int size,
+			   struct wstate *winfo)
+{
+	unsigned int off = winfo->total_len;
+	char *inbuf;
+	int ret;
+
+	ret = spool_buf(outfd, winfo);
+	if (ret || size == off)
+		return ret;
+	if (size < off)
+		return 1;
+
+	inbuf = mmap(NULL, size, PROT_READ, MAP_SHARED, infd, 0);
+	if (inbuf == MAP_FAILED) {
+		perror("mmap");
+		return 1;
+	}
+
+	ret = send_splice_pages(outfd, inbuf + off, size - off);
+	munmap(inbuf, size);
+	return ret;
+}
+
 static int do_mmap(int infd, int outfd, unsigned int size,
 		   struct wstate *winfo)
 {
@@ -1079,6 +1157,29 @@ static int copyfd_io_splice(int infd, int peerfd, int outfd, unsigned int size,
 	}
 
 	return err;
+}
+
+static int copyfd_io_splice_pages(int infd, int peerfd, int outfd,
+				  unsigned int size, bool *in_closed_after_out,
+				  struct wstate *winfo)
+{
+	int err;
+
+	if (listen_mode) {
+		err = do_recvfile(peerfd, outfd);
+		if (err)
+			return err;
+
+		return do_splice_pages(infd, peerfd, size, winfo);
+	}
+
+	err = do_splice_pages(infd, peerfd, size, winfo);
+	if (err)
+		return err;
+
+	shut_wr(peerfd);
+	*in_closed_after_out = true;
+	return do_recvfile(peerfd, outfd);
 }
 
 static bool process_cmsg_zc(struct msghdr *errmsg)
@@ -1339,6 +1440,14 @@ static int copyfd_io(int infd, int peerfd, int outfd, bool close_peerfd, struct 
 			return file_size;
 		ret = copyfd_io_splice(infd, peerfd, outfd, file_size,
 				       &in_closed_after_out, winfo);
+		break;
+
+	case CFG_MODE_SPLICE_PAGES:
+		file_size = get_infd_size(infd);
+		if (file_size < 0)
+			return file_size;
+		ret = copyfd_io_splice_pages(infd, peerfd, outfd, file_size,
+					     &in_closed_after_out, winfo);
 		break;
 
 	case CFG_MODE_ZEROCOPY:
@@ -1810,6 +1919,8 @@ int parse_mode(const char *mode)
 		return CFG_MODE_SENDFILE;
 	if (!strcasecmp(mode, "splice"))
 		return CFG_MODE_SPLICE;
+	if (!strcasecmp(mode, "splice_pages"))
+		return CFG_MODE_SPLICE_PAGES;
 	if (!strcasecmp(mode, "zerocopy"))
 		return CFG_MODE_ZEROCOPY;
 
@@ -1819,6 +1930,8 @@ int parse_mode(const char *mode)
 	fprintf(stderr, "\t\t\"mmap\" - send entire input file (mmap+write), then read response (-l will read input first)\n");
 	fprintf(stderr, "\t\t\"sendfile\" - send entire input file (sendfile), then read response (-l will read input first)\n");
 	fprintf(stderr, "\t\t\"splice\" - send entire input file (splice), then read response (-l will read input first)\n");
+	fprintf(stderr,
+		"\t\t\"splice_pages\" - vmsplice to a pipe, then splice to the socket\n");
 	fprintf(stderr, "\t\t\"zerocopy\" - send entire input file (zerocopy), then read response (-l will read input first)\n");
 
 	die_usage();
