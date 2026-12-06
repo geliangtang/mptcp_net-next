@@ -26,6 +26,7 @@ TEST_PROGS := \
 	mptcp_zerocopy_1.sh \
 	msg_zerocopy.sh \
 	pm_netlink.sh \
+	quic_test.sh \
 	simult_flows.sh \
 	test_tfo_inq.sh \
 	tlshd_v4map.sh \
@@ -43,6 +44,7 @@ TEST_GEN_FILES := \
 	msg_zerocopy \
 	multi_chunk \
 	pm_nl_ctl \
+	quic_test \
 	restore_ipv4 \
 	restore_ipv6 \
 	restore_mptcp_ipv4 \
@@ -57,7 +59,7 @@ TEST_FILES := \
 	settings \
 # end of TEST_FILES
 
-TEST_INCLUDES := ../lib.sh ../msg_zerocopy.sh $(wildcard ../lib/sh/*.sh)
+TEST_INCLUDES := ../lib.sh ../forwarding/lib.sh ../msg_zerocopy.sh ../quic_test.sh $(wildcard ../lib/sh/*.sh)
 
 EXTRA_CLEAN := *.pcap ksft-ftrace-*
 
@@ -110,6 +112,9 @@ $(OUTPUT)/restore_mptcp_ipv6: ../tcp_ao/restore.c $(TCP_AO_MPTCP_LIB)
 	$(CC) $< -D_GNU_SOURCE $(TCP_AO_CFLAGS) -DMPTCP_TEST -DIPV6_TEST $(TCP_AO_MPTCP_LDLIBS) -o $@
 
 $(OUTPUT)/msg_zerocopy: ../msg_zerocopy.c
+	$(LINK.c) $^ $(LDLIBS) -o $@
+
+$(OUTPUT)/quic_test: ../quic_test.c
 	$(LINK.c) $^ $(LDLIBS) -o $@
 
 $(OUTPUT)/tls: ../tls.c

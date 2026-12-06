@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0
 
 NUM_NETIFS=2
-source forwarding/lib.sh
+source "$(dirname "${0}")/forwarding/lib.sh"
 
 host_create()
 {

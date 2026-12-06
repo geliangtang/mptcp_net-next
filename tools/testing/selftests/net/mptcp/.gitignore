@@ -4,6 +4,7 @@ mptcp_diag
 mptcp_sockopt
 msg_zerocopy
 pm_nl_ctl
+quic_test
 restore_ipv4
 restore_ipv6
 restore_mptcp_ipv4
