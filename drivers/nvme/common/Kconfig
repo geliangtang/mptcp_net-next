@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+config NVME_QUIC_COMMON
+	def_tristate (NVME_TCP && NVME_QUIC) || (NVME_TARGET_TCP && NVME_TARGET_QUIC)
+	depends on IP_QUIC
+	select NET_HANDSHAKE
+
 config NVME_KEYRING
        tristate
        select KEYS

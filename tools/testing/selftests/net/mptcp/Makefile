@@ -25,6 +25,7 @@ TEST_PROGS := \
 	mptcp_zerocopy.sh \
 	mptcp_zerocopy_1.sh \
 	msg_zerocopy.sh \
+	nvme_quic.sh \
 	pm_netlink.sh \
 	quic_test.sh \
 	simult_flows.sh \

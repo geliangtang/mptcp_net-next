@@ -97,6 +97,18 @@ config NVME_TCP
 
 	  If unsure, say N.
 
+config NVME_QUIC
+	bool "NVMe over QUIC host support (experimental)"
+	depends on NVME_TCP && IP_QUIC
+	depends on NVME_TCP=m || IP_QUIC=y
+	select NET_HANDSHAKE
+	help
+	  Enables the NVMe host to connect to an NVMe target over QUIC.
+	  Each queue uses one QUIC connection and carries NVMe/TCP protocol
+	  data units on a bidirectional stream. The TLS handshake uses the
+	  network handshake service and requires a QUIC-capable handshake
+	  daemon. The transport currently uses X.509 authentication.
+
 config NVME_TCP_TLS
 	bool "NVMe over Fabrics TCP TLS encryption support"
 	depends on NVME_TCP

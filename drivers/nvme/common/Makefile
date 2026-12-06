@@ -2,6 +2,9 @@
 
 ccflags-y			+= -I$(src)
 
+obj-$(CONFIG_NVME_QUIC_COMMON)	+= nvme-quic-common.o
+nvme-quic-common-y		+= quic.o
+
 obj-$(CONFIG_NVME_AUTH)		+= nvme-auth.o
 obj-$(CONFIG_NVME_KEYRING)	+= nvme-keyring.o
 
