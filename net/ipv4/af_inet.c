@@ -527,7 +527,7 @@ int __inet_bind(struct sock *sk, struct sockaddr_unsized *uaddr, int addr_len,
 	 *      which case the sending device address is used.
 	 */
 	if (flags & BIND_WITH_LOCK)
-		lock_sock(sk);
+		lock_sock_nested(sk, SINGLE_DEPTH_NESTING);
 
 	/* Check these errors (active socket, double bind). */
 	err = -EINVAL;

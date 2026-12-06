@@ -668,7 +668,7 @@ int sock_bindtoindex(struct sock *sk, int ifindex, bool lock_sk)
 	int ret;
 
 	if (lock_sk)
-		lock_sock(sk);
+		lock_sock_nested(sk, SINGLE_DEPTH_NESTING);
 	ret = sock_bindtoindex_locked(sk, ifindex);
 	if (lock_sk)
 		release_sock(sk);
