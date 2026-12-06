@@ -7,6 +7,7 @@
 #include <linux/quic.h>
 #include <linux/tls.h>
 #include <arpa/inet.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -26,14 +27,17 @@ static int port = 1234;
 static char *dev[2];
 
 static char buf[65536];
+static char mpquic_txbuf[16384];
+static char mpquic_rxbuf[16384];
 static char msg[512];
 
 #define QUIC_MSG_STREAM_FLAGS \
 	(MSG_QUIC_STREAM_NEW | MSG_QUIC_STREAM_FIN | MSG_QUIC_STREAM_UNI | \
-	 MSG_QUIC_STREAM_DONTWAIT | MSG_QUIC_STREAM_SNDBLOCK)
+	 MSG_QUIC_STREAM_DONTWAIT | MSG_QUIC_STREAM_SNDBLOCK | \
+	 MSG_QUIC_STREAM_PATH)
 
-static ssize_t send_msg(int sockfd, const void *msg, size_t len, int64_t sid,
-			uint32_t flags)
+static ssize_t send_msg_path(int sockfd, const void *msg, size_t len,
+			     int64_t sid, uint32_t flags, uint32_t path_id)
 {
 	char outcmsg[CMSG_SPACE(sizeof(struct quic_stream_info))];
 	struct quic_stream_info *info;
@@ -59,8 +63,15 @@ static ssize_t send_msg(int sockfd, const void *msg, size_t len, int64_t sid,
 	info = (struct quic_stream_info *)CMSG_DATA(cmsg);
 	info->stream_id = sid;
 	info->stream_flags = (flags & QUIC_MSG_STREAM_FLAGS);
+	info->path_id = path_id;
 
 	return sendmsg(sockfd, &outmsg, (int)(flags & ~QUIC_MSG_STREAM_FLAGS));
+}
+
+static ssize_t send_msg(int sockfd, const void *msg, size_t len, int64_t sid,
+			uint32_t flags)
+{
+	return send_msg_path(sockfd, msg, len, sid, flags, 0);
 }
 
 static ssize_t recv_msg(int sockfd, void *msg, size_t len, int64_t *sid,
@@ -120,6 +131,22 @@ static int send_fail(int sockfd, const void *msg, size_t len, int64_t sid,
 {
 	if (send_msg(sockfd, msg, len, sid, flags) != -1) {
 		printf("%s: success sid=%d fl=%u\n", __func__, (int)sid, flags);
+		return -1;
+	}
+	return 0;
+}
+
+static int send_path_fail(int fd, int64_t sid, uint32_t path_id, int expected)
+{
+	uint32_t flags = MSG_QUIC_STREAM_NEW | MSG_QUIC_STREAM_FIN |
+			 MSG_QUIC_STREAM_PATH;
+	ssize_t ret;
+
+	ret = send_msg_path(fd, msg, sizeof(msg), sid, flags, path_id);
+	if (ret != -1 || errno != expected) {
+		printf("%s: fd=%d sid=%lld path=%u ret=%zd errno=%d expected=%d\n",
+		       __func__, fd, (long long)sid, path_id, ret,
+		       ret < 0 ? errno : 0, expected);
 		return -1;
 	}
 	return 0;
@@ -1857,6 +1884,1070 @@ static int test_notification(int connectfd, int acceptfd)
 	return 0;
 }
 
+/* A zero port offset requests an ephemeral port. */
+static int mpquic_path_init(int fd, struct quic_path_info *path, uint32_t id,
+			    int offset)
+{
+	struct sockaddr_storage local = {}, remote = {};
+	socklen_t len = sizeof(local);
+	struct sockaddr_in *addr;
+
+	if (getsockname(fd, (struct sockaddr *)&local, &len)) {
+		perror("getsockname");
+		return -1;
+	}
+	len = sizeof(remote);
+	if (getpeername(fd, (struct sockaddr *)&remote, &len)) {
+		perror("getpeername");
+		return -1;
+	}
+	/* The port has the same offset in sockaddr_in and sockaddr_in6. */
+	addr = (struct sockaddr_in *)&local;
+	addr->sin_port = offset ? htons(ntohs(addr->sin_port) + offset) : 0;
+	memset(path, 0, sizeof(*path));
+	memcpy(&path->local_addr, &local, sizeof(local));
+	memcpy(&path->remote_addr, &remote, sizeof(remote));
+	path->operation = QUIC_PATH_OPEN;
+	path->path_id = id;
+	return 0;
+}
+
+static int mpquic_path_op(int fd, struct quic_path_info *path, int expected)
+{
+	int retries = 10;
+	int err;
+
+	/* OPEN can request missing CIDs before checking the addresses. */
+	do {
+		err = setsockopt(fd, SOL_QUIC, QUIC_SOCKOPT_PATH, path,
+				 sizeof(*path)) ? errno : 0;
+		if (err == expected)
+			return 0;
+		if (err != EAGAIN || path->operation != QUIC_PATH_OPEN)
+			break;
+		usleep(100000);
+	} while (--retries);
+	printf("%s: fd=%d path=%u op=%u errno=%d expected=%d\n",
+	       __func__, fd, path->path_id, path->operation, err, expected);
+	return -1;
+}
+
+static int mpquic_open_path(int fd, uint32_t id, int offset)
+{
+	struct quic_path_info path;
+
+	if (mpquic_path_init(fd, &path, id, offset))
+		return -1;
+	return mpquic_path_op(fd, &path, 0);
+}
+
+/* Send one logical chunk, handling short nonblocking writes by draining the
+ * bytes already received before retrying the remainder.
+ */
+static int mpquic_transfer_chunk(int sendfd, int recvfd, int64_t sid,
+				 const char *data, size_t len, uint32_t flags,
+				 uint32_t path_id, int expected)
+{
+	size_t sent = 0, received = 0;
+	int retries = 0, ret;
+	int64_t recv_sid;
+	uint32_t recv_flags;
+	int fin = 0;
+
+	while (sent < len || received < len) {
+		if (sent < len) {
+			uint32_t send_flags = flags;
+
+			if (sent)
+				send_flags &= ~MSG_QUIC_STREAM_NEW;
+			ret = send_msg_path(sendfd, data + sent, len - sent, sid,
+					    send_flags | MSG_DONTWAIT |
+					    MSG_QUIC_STREAM_PATH, path_id);
+			if (ret > 0) {
+				sent += ret;
+				retries = 0;
+			} else if (ret < 0 &&
+				   (errno == EAGAIN || errno == ENOSPC)) {
+				if (received == sent &&
+				    ++retries > 50) {
+					printf("%s: send path=%u errno=%d offset=%zu\n",
+					       __func__, path_id, errno, sent);
+					return -1;
+				}
+				if (received == sent)
+					usleep(100000);
+			} else {
+				printf("%s: send path=%u errno=%d ret=%d offset=%zu\n",
+				       __func__, path_id, errno, ret, sent);
+				return -1;
+			}
+		}
+		if (received < sent) {
+			recv_sid = -1;
+			recv_flags = 0;
+			ret = recv_msg(recvfd, mpquic_rxbuf + received,
+				       sent - received, &recv_sid, &recv_flags);
+			if (ret < 0) {
+				printf("%s: recv path=%u errno=%d offset=%zu\n",
+				       __func__, path_id, errno, received);
+				return -1;
+			}
+			if (!ret) {
+				printf("%s: zero-length receive path=%u offset=%zu\n",
+				       __func__, path_id, received);
+				return -1;
+			}
+			if (recv_sid != sid) {
+				printf("%s: stream id=%lld expected=%lld\n", __func__,
+				       (long long)recv_sid, (long long)sid);
+				return -1;
+			}
+			received += ret;
+			fin |= !!(recv_flags & MSG_QUIC_STREAM_FIN);
+		}
+	}
+	if (!!(flags & MSG_QUIC_STREAM_FIN) != fin) {
+		printf("%s: unexpected FIN=%d on path=%u\n", __func__, fin, path_id);
+		return -1;
+	}
+	for (size_t i = 0; i < len; i++) {
+		if (mpquic_rxbuf[i] != (char)expected) {
+			printf("%s: path=%u offset=%zu expected=%d got=%u\n",
+			       __func__, path_id, i, expected,
+			       (unsigned char)mpquic_rxbuf[i]);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* Send iters 16K chunks on a uni stream, draining each on the peer before
+ * sending the next so the test stays within the flow control window.
+ */
+static int mpquic_transfer_dir(int sendfd, int recvfd, int iters, int64_t sid,
+			      uint32_t path_id)
+{
+	uint32_t flags;
+	int i;
+
+	for (i = 0; i < iters; i++) {
+		memset(mpquic_txbuf, i + 1, sizeof(mpquic_txbuf));
+		flags = i ? 0 : MSG_QUIC_STREAM_NEW;
+		if (i == iters - 1)
+			flags |= MSG_QUIC_STREAM_FIN;
+		if (mpquic_transfer_chunk(sendfd, recvfd, sid, mpquic_txbuf,
+					  sizeof(mpquic_txbuf), flags,
+					  path_id, i + 1))
+			return -1;
+	}
+	return 0;
+}
+
+/* Send client stream data on the selected path and return server stream data
+ * on the initial path. The server has no application-opened path in this test.
+ */
+static int mpquic_transfer_path(int connectfd, int acceptfd, int iters,
+			       int64_t sid, uint32_t path_id)
+{
+	if (mpquic_transfer_dir(connectfd, acceptfd, iters, sid, path_id))
+		return -1;
+	return mpquic_transfer_dir(acceptfd, connectfd, iters,
+				   sid + QUIC_STREAM_TYPE_SERVER_MASK, 0);
+}
+
+/* Send one small message without the MSG_QUIC_STREAM_PATH opt-in flag and drain
+ * it on the peer. The stray path_id must be ignored even after path 0 closes.
+ */
+static int mpquic_unflagged_transfer(int sendfd, int recvfd, int64_t sid,
+				     uint32_t path_id)
+{
+	uint32_t flags = MSG_QUIC_STREAM_NEW | MSG_QUIC_STREAM_FIN;
+	int64_t recv_sid = -1;
+	uint32_t recv_flags = 0;
+	ssize_t ret;
+
+	memset(msg, 0x5a, sizeof(msg));
+	ret = send_msg_path(sendfd, msg, sizeof(msg), sid, flags, path_id);
+	if (ret != sizeof(msg)) {
+		printf("%s: path=%u ret=%zd errno=%d\n", __func__, path_id,
+		       ret, ret < 0 ? errno : 0);
+		return -1;
+	}
+	ret = recv_msg(recvfd, mpquic_rxbuf, sizeof(msg), &recv_sid, &recv_flags);
+	if (ret != sizeof(msg) || recv_sid != sid ||
+	    memcmp(mpquic_rxbuf, msg, sizeof(msg))) {
+		printf("%s: path=%u ret=%zd sid=%lld errno=%d\n", __func__,
+		       path_id, ret, (long long)recv_sid, ret < 0 ? errno : 0);
+		return -1;
+	}
+	return 0;
+}
+
+/* Application-side round-robin scheduler: prefer available non-backup paths,
+ * and use backup paths only when no regular path is available.
+ */
+static uint32_t mpquic_schedule_path(const int *available, const int *backup,
+				     uint32_t *cursor)
+{
+	uint32_t id, n;
+	int pass;
+
+	for (pass = 0; pass < 2; pass++) {
+		for (n = 0; n < 3; n++) {
+			id = 1 + (*cursor + n) % 3;
+			if (!available[id] || (!pass && backup[id]))
+				continue;
+			*cursor = id % 3;
+			return id;
+		}
+	}
+	return 0;
+}
+
+/* Use one uni stream while the application scheduler moves consecutive
+ * chunks across paths. The receiver validates stream order and payload.
+ */
+static int mpquic_scheduled_transfer(int sendfd, int recvfd, int iters,
+				     int64_t sid, const int *available,
+				     const int *backup, int counts[])
+{
+	uint32_t path_id, cursor = 0, flags;
+	int i;
+
+	memset(counts, 0, sizeof(int) * 4);
+	for (i = 0; i < iters; i++) {
+		path_id = mpquic_schedule_path(available, backup, &cursor);
+		if (!path_id) {
+			printf("%s: no usable path\n", __func__);
+			return -1;
+		}
+		memset(mpquic_txbuf, i + 1, sizeof(mpquic_txbuf));
+		flags = i ? 0 : MSG_QUIC_STREAM_NEW;
+		if (i == iters - 1)
+			flags |= MSG_QUIC_STREAM_FIN;
+		if (mpquic_transfer_chunk(sendfd, recvfd, sid, mpquic_txbuf,
+					  sizeof(mpquic_txbuf), flags,
+					  path_id, i + 1))
+			return -1;
+		counts[path_id]++;
+	}
+	return 0;
+}
+
+static int mpquic_transfer(int connectfd, int acceptfd, int iters, int64_t sid)
+{
+	uint32_t path_id;
+
+	for (path_id = 1; path_id <= 3; path_id++) {
+		if (mpquic_transfer_path(connectfd, acceptfd, iters,
+					 sid + (path_id - 1) * 4, path_id))
+			return -1;
+	}
+	return 0;
+}
+
+static int test_mpquic_negotiate(void)
+{
+	struct quic_transport_param remote = {
+		.remote = 1,
+	};
+	struct quic_transport_param param = {
+		.initial_max_path_id_set = 1,
+	};
+	int listenfd, connectfd, acceptfd;
+	struct quic_path_info path = {};
+	unsigned int optlen;
+
+	printf("=> MPQUIC Negotiation Tests\n");
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			 sizeof(param)) ||
+	    setopt_pass(listenfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			 sizeof(param)))
+		return -1;
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0 || do_handshake(connectfd, acceptfd))
+		return -1;
+	optlen = sizeof(remote);
+	if (getopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &remote,
+			&optlen))
+		return -1;
+	if (!remote.initial_max_path_id_set || remote.initial_max_path_id) {
+		printf("%s: set=%d max_path_id=%u\n", __func__,
+		       remote.initial_max_path_id_set,
+		       remote.initial_max_path_id);
+		return -1;
+	}
+	path.operation = QUIC_PATH_AVAILABLE;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	printf("[] Negotiate multipath with initial_max_path_id=0\n");
+	close_sockets(connectfd, acceptfd);
+
+	param.initial_max_path_id = 1;
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			 sizeof(param)) ||
+	    setopt_pass(listenfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			 sizeof(param)))
+		return -1;
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0 || do_handshake(connectfd, acceptfd))
+		return -1;
+	optlen = sizeof(remote);
+	if (getopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &remote,
+			&optlen))
+		return -1;
+	if (!remote.initial_max_path_id_set ||
+	    remote.initial_max_path_id != 1) {
+		printf("%s: set=%d max_path_id=%u\n", __func__,
+		       remote.initial_max_path_id_set,
+		       remote.initial_max_path_id);
+		return -1;
+	}
+	printf("[] Negotiate one additional path\n");
+	close_sockets(connectfd, acceptfd);
+
+	/* The effective limit is the minimum of both sides' parameters. */
+	param.initial_max_path_id = 3;
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			 sizeof(param)))
+		return -1;
+	param.initial_max_path_id = 1;
+	if (setopt_pass(listenfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			 sizeof(param)))
+		return -1;
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0 || do_handshake(connectfd, acceptfd))
+		return -1;
+	if (mpquic_open_path(connectfd, 1, 1))
+		return -1;
+	if (mpquic_path_init(connectfd, &path, 2, 0) ||
+	    mpquic_path_op(connectfd, &path, EINVAL) ||
+	    send_path_fail(connectfd, 2, 2, EINVAL))
+		return -1;
+	printf("[] Reject path IDs above the negotiated limit\n");
+	close_sockets(connectfd, acceptfd);
+
+	/* Multipath stays disabled when only one side sets the parameter. */
+	param.initial_max_path_id = 1;
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			 sizeof(param)))
+		return -1;
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0 || do_handshake(connectfd, acceptfd))
+		return -1;
+	if (mpquic_path_init(connectfd, &path, 1, 0) ||
+	    mpquic_path_op(connectfd, &path, EINVAL))
+		return -1;
+	printf("[] Reject path operations without peer multipath support\n");
+	close_sockets(connectfd, acceptfd);
+	return 0;
+}
+
+static int test_mpquic_paths(void)
+{
+	struct quic_transport_param param = {
+		.initial_max_path_id_set = 1,
+		.initial_max_path_id = 3,
+	};
+	int available[4] = {}, backup[4] = {}, counts[4];
+	int listenfd, connectfd, acceptfd;
+	struct quic_path_info path = {};
+
+	printf("=> MPQUIC Path Tests\n");
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			 sizeof(param)) ||
+	    setopt_pass(listenfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			 sizeof(param)))
+		return -1;
+	if (send_path_fail(connectfd, QUIC_STREAM_TYPE_UNI_MASK, 1, EINVAL))
+		return -1;
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0 || do_handshake(connectfd, acceptfd))
+		return -1;
+	if (send_path_fail(connectfd, QUIC_STREAM_TYPE_UNI_MASK, 1, EINVAL))
+		return -1;
+
+	if (mpquic_open_path(connectfd, 1, 1))
+		return -1;
+	if (mpquic_transfer_path(connectfd, acceptfd, 1, 2, 1))
+		return -1;
+	printf("[] Open a path, validate it, and transfer data on it\n");
+
+	if (mpquic_open_path(connectfd, 2, 2) ||
+	    mpquic_open_path(connectfd, 3, 3))
+		return -1;
+	if (mpquic_transfer_path(connectfd, acceptfd, 1, 6, 2) ||
+	    mpquic_transfer_path(connectfd, acceptfd, 1, 10, 3))
+		return -1;
+	printf("[] Open three paths on distinct local ports and validate each\n");
+
+	/* Explicitly schedule data over paths 1, 2, and 3.  Transfer 1M each
+	 * way per path, or 256K per path under induced loss.
+	 */
+	if (mpquic_transfer(connectfd, acceptfd, 64, 14))
+		return -1;
+	printf("[] Transfer large data across three paths\n");
+
+	path.path_id = 1;
+	path.operation = QUIC_PATH_BACKUP;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	available[1] = available[2] = available[3] = 1;
+	backup[1] = 1;
+	if (mpquic_scheduled_transfer(connectfd, acceptfd,
+				       16, 26,
+				       available, backup, counts))
+		return -1;
+	if (counts[1] || !counts[2] || !counts[3]) {
+		printf("%s: backup scheduler counts=%d,%d,%d\n", __func__,
+		       counts[1], counts[2], counts[3]);
+		return -1;
+	}
+	printf("[] App scheduler sends one stream over non-backup paths\n");
+	path.operation = QUIC_PATH_AVAILABLE;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	backup[1] = 0;
+	if (mpquic_scheduled_transfer(connectfd, acceptfd,
+				       16, 30,
+				       available, backup, counts))
+		return -1;
+	if (!counts[1] || !counts[2] || !counts[3]) {
+		printf("%s: available scheduler counts=%d,%d,%d\n", __func__,
+		       counts[1], counts[2], counts[3]);
+		return -1;
+	}
+	printf("[] App scheduler splits one stream over paths 1, 2 and 3\n");
+	path.path_id = 0;
+	path.operation = QUIC_PATH_BACKUP;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	path.operation = QUIC_PATH_AVAILABLE;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	printf("[] Send backup/available status updates with scheduled traffic\n");
+
+	path.path_id = 1;
+	path.operation = QUIC_PATH_ABANDON;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	if (send_path_fail(connectfd, 38, 1, EINVAL))
+		return -1;
+	if (echo(connectfd, acceptfd, -1,
+		 MSG_QUIC_STREAM_NEW | MSG_QUIC_STREAM_FIN))
+		return -1;
+	if (mpquic_transfer_path(connectfd, acceptfd, 4, 38, 0))
+		return -1;
+	if (mpquic_path_init(connectfd, &path, 1, 0) ||
+	    mpquic_path_op(connectfd, &path, EINVAL))
+		return -1;
+	path.operation = QUIC_PATH_ABANDON;
+	if (mpquic_path_op(connectfd, &path, EALREADY))
+		return -1;
+	printf("[] Abandon a path and keep transferring on the initial path\n");
+	close_sockets(connectfd, acceptfd);
+	return 0;
+}
+
+/* Include path 0 in the set of eight path slots supported by the UAPI. */
+#define MPQUIC_PATHS 8
+
+/* Queue small writes on different paths before draining the stream. */
+static int mpquic_corked_transfer(int sendfd, int recvfd, int64_t sid)
+{
+	char data[MPQUIC_PATHS][128];
+	size_t received = 0;
+	int64_t recv_sid;
+	uint32_t flags;
+	int i, ret;
+
+	for (i = 0; i < MPQUIC_PATHS; i++) {
+		memset(data[i], i + 1, sizeof(data[i]));
+		flags = i ? 0 : MSG_QUIC_STREAM_NEW;
+		flags |= i == MPQUIC_PATHS - 1 ? MSG_QUIC_STREAM_FIN : MSG_MORE;
+		flags |= MSG_QUIC_STREAM_PATH;
+		ret = send_msg_path(sendfd, data[i], sizeof(data[i]), sid, flags, i);
+		if (ret != sizeof(data[i])) {
+			printf("%s: fd=%d path=%d ret=%d errno=%d\n",
+			       __func__, sendfd, i, ret, ret < 0 ? errno : 0);
+			return -1;
+		}
+	}
+	while (received < sizeof(data)) {
+		recv_sid = -1;
+		flags = 0;
+		ret = recv_msg(recvfd, mpquic_rxbuf + received,
+			       sizeof(data) - received, &recv_sid, &flags);
+		if (ret <= 0 || recv_sid != sid ||
+		    !!(flags & MSG_QUIC_STREAM_FIN) != (received + ret == sizeof(data)) ||
+		    memcmp(mpquic_rxbuf + received, (char *)data + received, ret)) {
+			printf("%s: fd=%d sid=%lld flags=%x offset=%zu ret=%d errno=%d\n",
+			       __func__, recvfd, (long long)recv_sid, flags,
+			       received, ret, ret < 0 ? errno : 0);
+			return -1;
+		}
+		received += ret;
+	}
+	return 0;
+}
+
+static int test_mpquic_limits(void)
+{
+	struct quic_connection_id_info cid = { .dest = 1, .prior_to = 1 };
+	struct quic_transport_param param = {
+		.initial_max_path_id_set = 1,
+		.initial_max_path_id = MPQUIC_PATHS,
+		.active_connection_id_limit = 2,
+	};
+	int listenfd, connectfd, acceptfd;
+	struct quic_path_info path;
+	int sid = 2, id;
+
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	if (setopt_fail(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)) || errno != EINVAL)
+		return -1;
+	param.initial_max_path_id--;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)) ||
+	    setopt_pass(listenfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)))
+		return -1;
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0 || do_handshake(connectfd, acceptfd))
+		return -1;
+
+	for (id = 0; id < 2; id++) {
+		struct quic_transport_param tp = { .remote = 1 };
+		int fd = id ? acceptfd : connectfd;
+		socklen_t len = sizeof(tp);
+
+		if (getopt_pass(fd, QUIC_SOCKOPT_TRANSPORT_PARAM, &tp, &len))
+			return -1;
+		if (!tp.initial_max_path_id_set ||
+		    tp.initial_max_path_id != MPQUIC_PATHS - 1 ||
+		    tp.active_connection_id_limit != 2) {
+			printf("%s: fd=%d max_path_id=%u set=%u cid_limit=%u\n",
+			       __func__, fd, tp.initial_max_path_id,
+			       tp.initial_max_path_id_set, tp.active_connection_id_limit);
+			return -1;
+		}
+	}
+
+	/* Exercise sparse path state before filling the remaining slots. */
+	for (id = MPQUIC_PATHS - 1; id > 0; id--, sid += 4) {
+		if (mpquic_path_init(connectfd, &path, id, 0) ||
+		    mpquic_path_op(connectfd, &path, 0) ||
+		    mpquic_path_op(connectfd, &path, EINVAL) ||
+		    mpquic_transfer_dir(connectfd, acceptfd, 1, sid, id) ||
+		    mpquic_transfer_dir(acceptfd, connectfd, 1, sid + 1, id))
+			return -1;
+	}
+	printf("[] Validate all additional paths in reverse order with two CIDs per path\n");
+
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_CONNECTION_ID, &cid, sizeof(cid)) ||
+	    setopt_pass(connectfd, QUIC_SOCKOPT_KEY_UPDATE, NULL, 0) ||
+	    mpquic_corked_transfer(connectfd, acceptfd, sid) ||
+	    mpquic_corked_transfer(acceptfd, connectfd, sid + 1))
+		return -1;
+	printf("[] Stripe a corked stream in both directions after CID and key updates\n");
+
+	path.operation = QUIC_PATH_ABANDON;
+	if (mpquic_path_op(acceptfd, &path, 0) ||
+	    send_path_fail(acceptfd, sid + 5, path.path_id, EINVAL) ||
+	    mpquic_transfer_dir(acceptfd, connectfd, 1, sid + 5, MPQUIC_PATHS - 1))
+		return -1;
+	printf("[] Keep the highest path usable after server-side abandonment of path 1\n");
+	close_sockets(connectfd, acceptfd);
+	return 0;
+}
+
+/* A UDP peer that never answers PATH_CHALLENGE keeps validation pending. */
+static int mpquic_pending_path(int client, int server)
+{
+	struct timeval timeout = { .tv_sec = 5 };
+	struct quic_path_info path;
+	int sink, i, ret = -1;
+	socklen_t len;
+
+	if (mpquic_path_init(client, &path, 1, 0))
+		return -1;
+	sink = socket(path.remote_addr.ss_family, SOCK_DGRAM, IPPROTO_UDP);
+	if (sink < 0) {
+		perror("UDP socket");
+		return -1;
+	}
+	len = sizeof(path.remote_addr);
+	((struct sockaddr_in *)&path.remote_addr)->sin_port = 0;
+	if ((dev[1] && setsockopt(sink, SOL_SOCKET, SO_BINDTODEVICE, dev[1],
+				 strlen(dev[1]) + 1)) ||
+	    setsockopt(sink, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+	    bind(sink, (struct sockaddr *)&path.remote_addr, len) ||
+	    getsockname(sink, (struct sockaddr *)&path.remote_addr, &len)) {
+		perror("UDP peer setup");
+		goto out;
+	}
+	if (mpquic_path_op(client, &path, 0))
+		goto out;
+	for (i = 0; i < 2; i++) {
+		if (recv(sink, buf, sizeof(buf), 0) <= 0) {
+			printf("%s: missing probe %d errno=%d\n", __func__, i, errno);
+			goto out;
+		}
+		if (send_path_fail(client, 2, 1, EAGAIN))
+			goto out;
+	}
+	path.operation = QUIC_PATH_ABANDON;
+	if (mpquic_path_op(client, &path, 0) ||
+	    send_path_fail(client, 2, 1, EINVAL) ||
+	    mpquic_transfer_path(client, server, 1, 2, 0))
+		goto out;
+	printf("[] Retry validation, reject early data and abandon a pending path\n");
+	ret = 0;
+out:
+	close(sink);
+	return ret;
+}
+
+static int test_mpquic_errors(void)
+{
+	struct quic_transport_param param = {
+		.initial_max_path_id_set = 1,
+		.initial_max_path_id = 1,
+	};
+	struct quic_path_info path = { .path_id = 1, .operation = QUIC_PATH_OPEN };
+	int listenfd, connectfd, acceptfd;
+
+	printf("=> MPQUIC Error Tests\n");
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)) ||
+	    setopt_pass(listenfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)) ||
+	    mpquic_path_op(connectfd, &path, EINVAL))
+		return -1;
+	printf("[] Reject path open before the handshake completes\n");
+
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0 || do_handshake(connectfd, acceptfd))
+		return -1;
+	if (mpquic_path_init(acceptfd, &path, 1, 0) ||
+	    mpquic_path_op(acceptfd, &path, EINVAL) ||
+	    mpquic_path_init(connectfd, &path, 0, 0) ||
+	    mpquic_path_op(connectfd, &path, EINVAL))
+		return -1;
+	path.path_id = UINT32_MAX;
+	if (mpquic_path_op(connectfd, &path, EINVAL) ||
+	    send_path_fail(connectfd, 2, path.path_id, EINVAL))
+		return -1;
+	path.path_id = 1;
+	if (setopt_fail(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path) - 1) ||
+	    errno != EINVAL)
+		return -1;
+	path.operation = 0;
+	if (mpquic_path_op(connectfd, &path, EINVAL))
+		return -1;
+	printf("[] Reject path open with bad ID, role, operation or length\n");
+
+	path.operation = QUIC_PATH_OPEN;
+	((struct sockaddr_in *)&path.remote_addr)->sin_port = 0;
+	if (mpquic_path_op(connectfd, &path, EINVAL) ||
+	    mpquic_path_init(connectfd, &path, 1, 0))
+		return -1;
+	path.remote_addr.ss_family = AF_UNSPEC;
+	if (mpquic_path_op(connectfd, &path, EINVAL) ||
+	    mpquic_path_init(connectfd, &path, 1, 0))
+		return -1;
+	path.local_addr.ss_family = AF_UNSPEC;
+	if (mpquic_path_op(connectfd, &path, EINVAL))
+		return -1;
+	printf("[] Reject path open with zero remote port or bad address family\n");
+	if (mpquic_pending_path(connectfd, acceptfd))
+		return -1;
+	close_sockets(connectfd, acceptfd);
+	return 0;
+}
+
+static int test_mpquic_path_flag(void)
+{
+	struct quic_transport_param param = {
+		.initial_max_path_id_set = 1,
+		.initial_max_path_id = 3,
+	};
+	int listenfd, connectfd, acceptfd;
+	struct quic_path_info path = {};
+
+	printf("=> MPQUIC Path Flag Tests\n");
+
+	/* A non-multipath connection must ignore a stray path_id when the
+	 * opt-in flag is absent, rather than fail the sendmsg.
+	 */
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0 || do_handshake(connectfd, acceptfd))
+		return -1;
+	if (mpquic_unflagged_transfer(connectfd, acceptfd, 2, 7))
+		return -1;
+	close_sockets(connectfd, acceptfd);
+	printf("[] Non-multipath sendmsg ignores path_id without the opt-in flag\n");
+
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)) ||
+	    setopt_pass(listenfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)))
+		return -1;
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0 || do_handshake(connectfd, acceptfd))
+		return -1;
+
+	/* Path 1 is not opened: a flagged send is rejected, an unflagged send
+	 * ignores path_id and uses the initial path.
+	 */
+	if (send_path_fail(connectfd, 2, 1, EINVAL))
+		return -1;
+	if (mpquic_unflagged_transfer(connectfd, acceptfd, 4, 1))
+		return -1;
+	printf("[] Unflagged path_id is ignored on an unopened path\n");
+
+	/* With the flag, a validated path carries the stream data. */
+	if (mpquic_open_path(connectfd, 1, 1))
+		return -1;
+	if (mpquic_transfer_path(connectfd, acceptfd, 1, 6, 1))
+		return -1;
+	printf("[] Flagged path_id selects the validated path\n");
+
+	/* After abandonment a flagged send is rejected, but an unflagged send
+	 * still ignores the dead path_id and keeps transferring on path 0.
+	 */
+	path.path_id = 1;
+	path.operation = QUIC_PATH_ABANDON;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	if (send_path_fail(connectfd, 8, 1, EINVAL))
+		return -1;
+	if (mpquic_unflagged_transfer(connectfd, acceptfd, 10, 1))
+		return -1;
+	printf("[] Unflagged path_id is ignored on an abandoned path\n");
+
+	close_sockets(connectfd, acceptfd);
+	return 0;
+}
+
+static int rfc_mp_pair(uint32_t max_path_id, int *connectfd, int *acceptfd)
+{
+	struct quic_transport_param param = {
+		.max_datagram_frame_size = 1400,
+		.initial_max_path_id_set = 1,
+		.initial_max_path_id = max_path_id,
+	};
+	int listenfd;
+
+	if (create_socket_pair(&listenfd, connectfd))
+		return -1;
+	if (setopt_pass(*connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)) ||
+	    setopt_pass(listenfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)))
+		return -1;
+	*acceptfd = accept_socket(listenfd, *connectfd);
+	if (*acceptfd < 0 || do_handshake(*connectfd, *acceptfd))
+		return -1;
+	return 0;
+}
+
+static int rfc_path_status(int fd, uint32_t path_id, struct quic_path_status *st)
+{
+	socklen_t len = sizeof(*st);
+
+	memset(st, 0, sizeof(*st));
+	st->path_id = path_id;
+	return getopt_pass(fd, QUIC_SOCKOPT_PATH, st, &len);
+}
+
+/* Walk RFC 10069 in section order, checking the requirements observable from
+ * userspace. Internal-only behavior (nonce §2.4, per-path recovery §5.3/§5.7,
+ * RTT §5.4) is exercised by the in-kernel KUnit suite instead.
+ */
+static int test_mpquic_rfc(void)
+{
+	struct quic_connection_id_info cid = { .path_id = 1, .active = 1 };
+	struct quic_transport_param remote = { .remote = 1 };
+	struct quic_transport_param param;
+	struct quic_path_status st;
+	struct quic_path_info path;
+	int listenfd, connectfd, acceptfd;
+	unsigned int optlen;
+
+	printf("=> MPQUIC RFC 10069 Section Tests\n");
+
+	/* §2.1: initial_max_path_id is negotiated and advertised to the peer. */
+	if (rfc_mp_pair(3, &connectfd, &acceptfd))
+		return -1;
+	optlen = sizeof(remote);
+	if (getopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &remote,
+			&optlen))
+		return -1;
+	if (!remote.initial_max_path_id_set || remote.initial_max_path_id != 3) {
+		printf("§2.1: set=%d max=%u\n", remote.initial_max_path_id_set,
+		       remote.initial_max_path_id);
+		return -1;
+	}
+	if (rfc_path_status(acceptfd, 0, &st) || !st.used || !st.validated)
+		return -1;
+	close_sockets(connectfd, acceptfd);
+	printf("[] §2.1 initial_max_path_id negotiated\n");
+
+	/* §2.1: the path ID limit is bounded (implementation caps at 7). */
+	listenfd = create_listen_socket(NULL);
+	connectfd = create_connect_socket();
+	if (listenfd < 0 || connectfd < 0)
+		return -1;
+	memset(&param, 0, sizeof(param));
+	param.initial_max_path_id_set = 1;
+	param.initial_max_path_id = 8;
+	if (setopt_fail(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)))
+		return -1;
+	close(listenfd);
+	close(connectfd);
+	printf("[] §2.1 initial_max_path_id above the limit rejected\n");
+
+	/* §2.1: value 0 enables the extension without permitting extra paths. */
+	if (rfc_mp_pair(0, &connectfd, &acceptfd))
+		return -1;
+	if (send_path_fail(connectfd, 2, 1, EINVAL))
+		return -1;
+	close_sockets(connectfd, acceptfd);
+	printf("[] §2.1 initial_max_path_id=0 permits no extra path\n");
+
+	/* §2.2: disable_active_migration forbids new paths to the handshake
+	 * address, but paths to other addresses remain valid.
+	 */
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	memset(&param, 0, sizeof(param));
+	param.initial_max_path_id_set = 1;
+	param.initial_max_path_id = 3;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)))
+		return -1;
+	param.disable_active_migration = 1;
+	if (setopt_pass(listenfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)))
+		return -1;
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0 || do_handshake(connectfd, acceptfd))
+		return -1;
+	if (mpquic_path_init(connectfd, &path, 1, 0) ||
+	    mpquic_path_op(connectfd, &path, EINVAL))
+		return -1;
+	if (mpquic_path_init(connectfd, &path, 1, 0))
+		return -1;
+	((struct sockaddr_in *)&path.remote_addr)->sin_port =
+		htons(ntohs(((struct sockaddr_in *)&path.remote_addr)->sin_port) + 1);
+	if (mpquic_path_op(connectfd, &path, 0))
+		return -1;
+	close_sockets(connectfd, acceptfd);
+	printf("[] §2.2 disable_active_migration gates handshake-address paths\n");
+
+	/* §3.1: only the client opens paths; opening needs a completed handshake
+	 * and a validated path before it carries data.
+	 */
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	memset(&param, 0, sizeof(param));
+	param.initial_max_path_id_set = 1;
+	param.initial_max_path_id = 3;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)) ||
+	    setopt_pass(listenfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)))
+		return -1;
+	memset(&path, 0, sizeof(path));
+	path.path_id = 1;
+	path.operation = QUIC_PATH_OPEN;
+	if (mpquic_path_op(connectfd, &path, EINVAL))
+		return -1;
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0 || do_handshake(connectfd, acceptfd))
+		return -1;
+	if (mpquic_path_init(acceptfd, &path, 1, 1) ||
+	    mpquic_path_op(acceptfd, &path, EINVAL))
+		return -1;
+	if (mpquic_open_path(connectfd, 1, 1) ||
+	    mpquic_transfer_path(connectfd, acceptfd, 1, 2, 1))
+		return -1;
+	if (rfc_path_status(connectfd, 1, &st) || !st.used || !st.validated) {
+		printf("§3.1: used=%d validated=%d\n", st.used, st.validated);
+		return -1;
+	}
+	close_sockets(connectfd, acceptfd);
+	printf("[] §3.1 client-only open, validation before data\n");
+
+	/* §3.3: PATH_STATUS_BACKUP/AVAILABLE convey the peer's preference. */
+	if (rfc_mp_pair(3, &connectfd, &acceptfd))
+		return -1;
+	if (mpquic_open_path(connectfd, 1, 1) ||
+	    mpquic_transfer_path(connectfd, acceptfd, 1, 6, 1))
+		return -1;
+	memset(&path, 0, sizeof(path));
+	path.path_id = 1;
+	path.operation = QUIC_PATH_BACKUP;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)) ||
+	    mpquic_transfer_path(connectfd, acceptfd, 1, 10, 0) ||
+	    rfc_path_status(acceptfd, 1, &st) || !st.peer_backup) {
+		printf("§3.3: peer_backup=%d\n", st.peer_backup);
+		return -1;
+	}
+	path.operation = QUIC_PATH_AVAILABLE;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)) ||
+	    mpquic_transfer_path(connectfd, acceptfd, 1, 14, 0) ||
+	    rfc_path_status(acceptfd, 1, &st) || st.peer_backup) {
+		printf("§3.3: peer_backup=%d\n", st.peer_backup);
+		return -1;
+	}
+	close_sockets(connectfd, acceptfd);
+	printf("[] §3.3 backup/available status observed by peer\n");
+
+	/* §3.4: an abandoned path ID is not reusable; unused paths and path 0
+	 * may be abandoned; the last viable path may not.
+	 */
+	if (rfc_mp_pair(3, &connectfd, &acceptfd))
+		return -1;
+	if (mpquic_open_path(connectfd, 1, 1) ||
+	    mpquic_transfer_path(connectfd, acceptfd, 1, 18, 1))
+		return -1;
+	memset(&path, 0, sizeof(path));
+	path.path_id = 1;
+	path.operation = QUIC_PATH_ABANDON;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)) ||
+	    rfc_path_status(connectfd, 1, &st) || !st.abandoned)
+		return -1;
+	if (mpquic_path_init(connectfd, &path, 1, 1) ||
+	    mpquic_path_op(connectfd, &path, EINVAL))
+		return -1;
+	path.path_id = 2;
+	path.operation = QUIC_PATH_ABANDON;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)) ||
+	    rfc_path_status(connectfd, 2, &st) || !st.abandoned)
+		return -1;
+	close_sockets(connectfd, acceptfd);
+	printf("[] §3.4 abandon: no reuse, unused path\n");
+
+	/* §3.4: path 0 may be abandoned when another validated path remains. */
+	if (rfc_mp_pair(3, &connectfd, &acceptfd))
+		return -1;
+	if (mpquic_open_path(connectfd, 1, 1) ||
+	    mpquic_transfer_path(connectfd, acceptfd, 1, 22, 1))
+		return -1;
+	memset(&path, 0, sizeof(path));
+	path.path_id = 0;
+	path.operation = QUIC_PATH_ABANDON;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_CONNECTION_ID, &cid,
+			sizeof(cid)))
+		return -1;
+	cid.active = 0;
+	optlen = sizeof(cid);
+	if (getopt_pass(connectfd, QUIC_SOCKOPT_CONNECTION_ID, &cid, &optlen) ||
+	    cid.path_id != 1 || cid.active != 1)
+		return -1;
+	if (send_path_fail(connectfd, 26, 0, ENETUNREACH) ||
+	    mpquic_transfer_dir(connectfd, acceptfd, 1, 26, 1) ||
+	    mpquic_transfer_dir(acceptfd, connectfd, 1, 27, 1) ||
+	    mpquic_unflagged_transfer(connectfd, acceptfd, 30, UINT32_MAX) ||
+	    send_pass(connectfd, msg, sizeof(msg), -1, MSG_QUIC_DATAGRAM))
+		return -1;
+	close_sockets(connectfd, acceptfd);
+	printf("[] §3.4 path 0 abandoned with a validated alternative\n");
+
+	if (rfc_mp_pair(1, &connectfd, &acceptfd))
+		return -1;
+	if (mpquic_open_path(connectfd, 1, 1))
+		return -1;
+	memset(&path, 0, sizeof(path));
+	path.path_id = 1;
+	path.operation = QUIC_PATH_ABANDON;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	path.path_id = 0;
+	if (setopt_fail(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	close_sockets(connectfd, acceptfd);
+	printf("[] §3.4 last viable path cannot be abandoned\n");
+
+	/* §4: a path ID above the negotiated limit is rejected. */
+	if (rfc_mp_pair(1, &connectfd, &acceptfd))
+		return -1;
+	if (send_path_fail(connectfd, 22, 2, EINVAL) ||
+	    send_path_fail(connectfd, 22, 1, EINVAL))
+		return -1;
+	close_sockets(connectfd, acceptfd);
+	printf("[] §4 path ID above limit / unopened path rejected\n");
+
+	return 0;
+}
+
+static int test_mpquic_param_remote(void)
+{
+	struct quic_transport_param param = {
+		.initial_max_path_id_set = 1,
+		.initial_max_path_id = MPQUIC_PATHS,
+		.remote = 1,
+	};
+	int listenfd, connectfd, acceptfd;
+
+	printf("=> MPQUIC Remote Transport Param Tests\n");
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0)
+		return -1;
+	/* Remote (0-RTT preload) params are not bounded by the local cap. */
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			sizeof(param)))
+		return -1;
+	printf("[] Remote initial_max_path_id=%u accepted\n",
+	       param.initial_max_path_id);
+	close_sockets(connectfd, acceptfd);
+	return 0;
+}
+
+static int test_mpquic(void)
+{
+	if (test_mpquic_negotiate())
+		return -1;
+	if (test_mpquic_param_remote())
+		return -1;
+	if (test_mpquic_paths())
+		return -1;
+	if (test_mpquic_limits())
+		return -1;
+	if (test_mpquic_errors())
+		return -1;
+	if (test_mpquic_path_flag())
+		return -1;
+	if (test_mpquic_rfc())
+		return -1;
+	return 0;
+}
+
 static int test_close(int connectfd, int acceptfd)
 {
 	struct quic_connection_close info = {};
@@ -1921,6 +3012,9 @@ static int func_test(char *argv[])
 		return -1;
 
 	if (test_notification(connectfd, acceptfd))
+		return -1;
+
+	if (test_mpquic())
 		return -1;
 
 	if (test_close(connectfd, acceptfd))
