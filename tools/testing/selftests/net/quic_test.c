@@ -597,6 +597,29 @@ static const uint8_t fake_encrypted_extensions[] = {
 };
 
 static int early_data;
+static bool nvme_alpn;
+
+static const uint8_t fake_nvme_client_hello[] = { /* ALPN("nvme-quic") */
+	0x01, 0x00, 0x00, 0x3b, 0x03, 0x03, 0x00, 0x01,
+	0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+	0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11,
+	0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+	0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x00, 0x00,
+	0x02, 0x13, 0x01, 0x01, 0x00, 0x00, 0x10, 0x00,
+	0x10, 0x00, 0x0c, 0x00, 0x0a, 0x09, 0x6e, 0x76,
+	0x6d, 0x65, 0x2d, 0x71, 0x75, 0x69, 0x63,
+};
+
+static size_t fake_client_hello_len(void)
+{
+	return nvme_alpn ? sizeof(fake_nvme_client_hello) :
+			   sizeof(fake_client_hello);
+}
+
+static const uint8_t *fake_client_hello_data(void)
+{
+	return nvme_alpn ? fake_nvme_client_hello : fake_client_hello;
+}
 
 static int send_fake_handshake(int sockfd, uint8_t level, uint8_t serv)
 {
@@ -612,9 +635,9 @@ static int send_fake_handshake(int sockfd, uint8_t level, uint8_t serv)
 		if (early_data && set_fake_keys(sockfd, QUIC_CRYPTO_EARLY, 0))
 			return -1;
 		/* ClientHello + TP_EXT */
-		memcpy(msg, fake_client_hello, sizeof(fake_client_hello));
-		memcpy(&msg[sizeof(fake_client_hello)], ext, len);
-		len += sizeof(fake_client_hello);
+		memcpy(msg, fake_client_hello_data(), fake_client_hello_len());
+		memcpy(&msg[fake_client_hello_len()], ext, len);
+		len += fake_client_hello_len();
 	}
 
 	if (serv && level == QUIC_CRYPTO_HANDSHAKE) {
@@ -658,10 +681,10 @@ static int recv_fake_handshake(int sockfd, uint8_t level, uint8_t serv)
 
 	len = ret;
 	if ((serv && level == QUIC_CRYPTO_INITIAL)) {
-		ext = &msg[sizeof(fake_client_hello)];
-		if (len < sizeof(fake_client_hello))
+		ext = &msg[fake_client_hello_len()];
+		if (len < fake_client_hello_len())
 			return -1;
-		len -= sizeof(fake_client_hello);
+		len -= fake_client_hello_len();
 		if (setopt_pass(sockfd, QUIC_SOCKOPT_TRANSPORT_PARAM_EXT, ext,
 				len))
 			return -1;
@@ -2196,6 +2219,8 @@ static int fake_tlshd(char *argv[])
 			return -1;
 		}
 	}
+	if (argv[3] && !strcmp(argv[3], "nvme-quic"))
+		nvme_alpn = true;
 
 	fd = get_new_fd();
 	if (fd < 0)

@@ -373,6 +373,32 @@ static void quic_write_space(struct sock *sk)
 	rcu_read_unlock();
 }
 
+/* Keep QUIC sockets distinct from their UDP tunnel sockets in lockdep. */
+static struct lock_class_key quic_slock_keys[2][2];
+static struct lock_class_key quic_lock_keys[2][2];
+
+static void quic_reclassify_socket(struct sock *sk)
+{
+	bool is_ipv6 = sk->sk_family == AF_INET6;
+	bool is_kern = !!sk->sk_kern_sock;
+	const char *slock_name, *lock_name;
+
+	if (is_kern) {
+		slock_name = is_ipv6 ? "qkslock-AF_INET6" : "qkslock-AF_INET";
+		lock_name = is_ipv6 ? "qk_sk_lock-AF_INET6" :
+				      "qk_sk_lock-AF_INET";
+	} else {
+		slock_name = is_ipv6 ? "quslock-AF_INET6" : "quslock-AF_INET";
+		lock_name = is_ipv6 ? "qu_sk_lock-AF_INET6" :
+				      "qu_sk_lock-AF_INET";
+	}
+
+	sock_lock_init_class_and_name(sk, slock_name,
+				      &quic_slock_keys[is_kern][is_ipv6],
+				      lock_name,
+				      &quic_lock_keys[is_kern][is_ipv6]);
+}
+
 /* Apply QUIC transport parameters to subcomponents of the socket. */
 static void quic_sock_apply_transport_param(struct sock *sk,
 					    struct quic_transport_param *p)
@@ -465,6 +491,8 @@ static int quic_init_sock(struct sock *sk)
 	struct quic_pnspace *space;
 	struct quic_crypto *crypto;
 	u8 i;
+
+	quic_reclassify_socket(sk);
 
 	sk->sk_destruct = quic_sock_destruct;
 	sk->sk_write_space = quic_write_space;

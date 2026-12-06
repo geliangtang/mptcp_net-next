@@ -26,6 +26,9 @@
 #include "nvme.h"
 #include "fabrics.h"
 #include "tcp-sockopt.h"
+#include "quic.h"
+
+#define NVME_QUIC_RX_SIZE	(16 * PAGE_SIZE)
 
 struct nvme_tcp_queue;
 
@@ -52,7 +55,7 @@ MODULE_PARM_DESC(wq_unbound, "Use unbound workqueue for nvme-tcp IO context (def
  * TLS handshake timeout
  */
 static unsigned int tls_handshake_timeout = 10;
-#ifdef CONFIG_NVME_TCP_TLS
+#if defined(CONFIG_NVME_TCP_TLS) || defined(CONFIG_NVME_QUIC)
 static int tls_handshake_timeout_set(const char *val,
 				     const struct kernel_param *kp)
 {
@@ -140,6 +143,10 @@ enum nvme_tcp_recv_state {
 struct nvme_tcp_ctrl;
 struct nvme_tcp_queue {
 	struct socket		*sock;
+	struct sk_buff		*quic_rx;
+	void (*quic_data_ready)(struct sock *sk);
+	void (*quic_state_change)(struct sock *sk);
+	void (*quic_write_space)(struct sock *sk);
 	struct work_struct	io_work;
 	int			io_cpu;
 
@@ -1185,6 +1192,10 @@ static void nvme_tcp_state_change(struct sock *sk)
 	queue = sk->sk_user_data;
 	if (!queue)
 		goto done;
+	if (nvme_is_quic(sk->sk_socket) && sk->sk_state == TCP_CLOSE) {
+		nvme_tcp_error_recovery(&queue->ctrl->ctrl);
+		goto done;
+	}
 
 	switch (sk->sk_state) {
 	case TCP_CLOSE:
@@ -1276,12 +1287,12 @@ static int nvme_tcp_try_send_data(struct nvme_tcp_request *req)
 	iter = req->iter;
 	iov_iter_truncate(&iter, len);
 	msg.msg_iter = iter;
-	ret = sock_sendmsg(queue->sock, &msg);
+	ret = nvme_tcp_sendmsg(queue->sock, &msg);
 	if (ret == -ENOBUFS && (msg.msg_flags & MSG_ZEROCOPY)) {
 		nvme_tcp_drain_errqueue(queue);
 		msg.msg_flags &= ~MSG_ZEROCOPY;
 		msg.msg_flags |= MSG_SPLICE_PAGES;
-		ret = sock_sendmsg(queue->sock, &msg);
+		ret = nvme_tcp_sendmsg(queue->sock, &msg);
 	}
 	if (ret <= 0)
 		return ret;
@@ -1329,7 +1340,7 @@ static int nvme_tcp_try_send_cmd_pdu(struct nvme_tcp_request *req)
 
 	bvec_set_virt(&bvec, (void *)pdu + req->offset, len);
 	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, &bvec, 1, len);
-	ret = sock_sendmsg(queue->sock, &msg);
+	ret = nvme_tcp_sendmsg(queue->sock, &msg);
 	if (unlikely(ret <= 0))
 		return ret;
 
@@ -1367,7 +1378,7 @@ static int nvme_tcp_try_send_data_pdu(struct nvme_tcp_request *req)
 
 	bvec_set_virt(&bvec, (void *)pdu + req->offset, len);
 	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, &bvec, 1, len);
-	ret = sock_sendmsg(queue->sock, &msg);
+	ret = nvme_tcp_sendmsg(queue->sock, &msg);
 	if (unlikely(ret <= 0))
 		return ret;
 
@@ -1400,7 +1411,8 @@ static int nvme_tcp_try_send_ddgst(struct nvme_tcp_request *req)
 	else
 		msg.msg_flags |= MSG_EOR;
 
-	ret = kernel_sendmsg(queue->sock, &msg, &iov, 1, iov.iov_len);
+	iov_iter_kvec(&msg.msg_iter, ITER_SOURCE, &iov, 1, iov.iov_len);
+	ret = nvme_tcp_sendmsg(queue->sock, &msg);
 	if (unlikely(ret <= 0))
 		return ret;
 
@@ -1481,7 +1493,27 @@ static int nvme_tcp_try_recv(struct nvme_tcp_queue *queue)
 	rd_desc.count = 1;
 	lock_sock(sk);
 	queue->nr_cqe = 0;
-	consumed = sock->ops->read_sock(sk, &rd_desc, nvme_tcp_recv_skb);
+	if (nvme_is_quic(sock)) {
+		struct sk_buff *skb = queue->quic_rx;
+		struct kvec iov = { .iov_base = skb->data,
+				    .iov_len = skb_tailroom(skb) };
+		struct msghdr msg = {};
+
+		/* QUIC queues are serviced by io_work. */
+		release_sock(sk);
+		iov_iter_kvec(&msg.msg_iter, ITER_DEST, &iov, 1, iov.iov_len);
+		skb_reset_tail_pointer(skb);
+		consumed = nvme_quic_recvmsg(sock, &msg, MSG_DONTWAIT);
+		lock_sock(sk);
+		if (consumed > 0) {
+			skb_put(skb, consumed);
+			consumed = nvme_tcp_recv_skb(&rd_desc, skb, 0,
+						     consumed);
+		}
+	} else {
+		consumed = sock->ops->read_sock(sk, &rd_desc,
+						nvme_tcp_recv_skb);
+	}
 	/*
 	 * kTLS cannot pass a TLS record without application data to
 	 * nvme_tcp_recv_skb(). It returns -EINVAL and leaves the record at
@@ -1630,6 +1662,8 @@ static void nvme_tcp_free_queue(struct nvme_ctrl *nctrl, int qid)
 	memalloc_noio_restore(noio_flag);
 
 	kfree(queue->pdu);
+	kfree_skb(queue->quic_rx);
+	queue->quic_rx = NULL;
 }
 
 static int nvme_tcp_recv_tls_alert(struct nvme_tcp_queue *queue,
@@ -1806,6 +1840,18 @@ static int nvme_tcp_recv_icresp(struct nvme_tcp_queue *queue,
 	u8 ctype;
 	int i, ret;
 
+	if (nvme_is_quic(queue->sock)) {
+		iov = (struct kvec){ icresp, sizeof(*icresp) };
+		msg = (struct msghdr){};
+		iov_iter_kvec(&msg.msg_iter, ITER_DEST, &iov, 1, iov.iov_len);
+		while (msg_data_left(&msg)) {
+			ret = nvme_quic_recvmsg(queue->sock, &msg, 0);
+			if (ret < 0)
+				return ret;
+		}
+		return sizeof(*icresp);
+	}
+
 	for (i = 0; i < NVME_TCP_ICRESP_MAX_RECORDS; i++) {
 		memset(&msg, 0, sizeof(msg));
 		memset(&u, 0, sizeof(u));
@@ -1871,7 +1917,10 @@ static int nvme_tcp_init_connection(struct nvme_tcp_queue *queue)
 
 	iov.iov_base = icreq;
 	iov.iov_len = sizeof(*icreq);
-	ret = kernel_sendmsg(queue->sock, &msg, &iov, 1, iov.iov_len);
+	if (nvme_is_quic(queue->sock))
+		ret = nvme_quic_send_ic(queue->sock, &iov, true);
+	else
+		ret = kernel_sendmsg(queue->sock, &msg, &iov, 1, iov.iov_len);
 	if (ret < 0) {
 		pr_warn("queue %d: failed to send icreq, error %d\n",
 			nvme_tcp_queue_id(queue), ret);
@@ -2164,6 +2213,10 @@ static int nvme_tcp_alloc_queue(struct nvme_ctrl *nctrl, int qid,
 	else if (!strcmp(ctrl->ctrl.ops->name, "mptcp"))
 		proto = IPPROTO_MPTCP;
 #endif
+#ifdef CONFIG_NVME_QUIC
+	else if (!strcmp(ctrl->ctrl.ops->name, "quic"))
+		proto = IPPROTO_QUIC;
+#endif
 	else
 		return -EINVAL;
 
@@ -2191,20 +2244,19 @@ static int nvme_tcp_alloc_queue(struct nvme_ctrl *nctrl, int qid,
 
 	sk_net_refcnt_upgrade(queue->sock->sk);
 
-	/* Single syn retry */
-	nvme_tcp_sock_set_syncnt(queue->sock->sk, 1);
-
-	/* Set TCP no delay */
-	nvme_tcp_sock_set_nodelay(queue->sock->sk);
-
-	nvme_tcp_sock_set_zerocopy(queue->sock->sk);
-
-	/*
-	 * Cleanup whatever is sitting in the TCP transmit queue on socket
-	 * close. This is done to prevent stale data from being sent should
-	 * the network connection be restored before TCP times out.
-	 */
-	nvme_tcp_sock_no_linger(queue->sock->sk);
+	if (proto == IPPROTO_QUIC) {
+		queue->quic_rx = alloc_skb(NVME_QUIC_RX_SIZE, GFP_KERNEL);
+		if (!queue->quic_rx) {
+			ret = -ENOMEM;
+			goto err_sock;
+		}
+	} else {
+		nvme_tcp_sock_set_syncnt(queue->sock->sk, 1);
+		nvme_tcp_sock_set_nodelay(queue->sock->sk);
+		nvme_tcp_sock_set_zerocopy(queue->sock->sk);
+		/* Discard stale PDUs when closing a disconnected socket. */
+		nvme_tcp_sock_no_linger(queue->sock->sk);
+	}
 
 	pr_info("%s so_priority=%d nctrl->opts->tos=%d\n",
 		__func__, so_priority, nctrl->opts->tos);
@@ -2268,7 +2320,12 @@ static int nvme_tcp_alloc_queue(struct nvme_ctrl *nctrl, int qid,
 	}
 
 	/* If PSKs are configured try to start TLS */
-	if (nvme_tcp_tls_configured(nctrl) && pskid) {
+	if (nvme_is_quic(queue->sock)) {
+		ret = nvme_quic_handshake(queue->sock, nctrl->opts->traddr,
+					  READ_ONCE(tls_handshake_timeout));
+		if (ret)
+			goto err_init_connect;
+	} else if (nvme_tcp_tls_configured(nctrl) && pskid) {
 		ret = nvme_tcp_start_tls(nctrl, queue, pskid);
 		if (ret)
 			goto err_init_connect;
@@ -2289,6 +2346,8 @@ err_init_connect:
 err_rcv_pdu:
 	kfree(queue->pdu);
 err_sock:
+	kfree_skb(queue->quic_rx);
+	queue->quic_rx = NULL;
 	/* Use sync variant - see nvme_tcp_free_queue() for explanation */
 	__fput_sync(queue->sock->file);
 	queue->sock = NULL;
@@ -2298,6 +2357,14 @@ err_sock:
 static void nvme_tcp_restore_sock_ops(struct nvme_tcp_queue *queue)
 {
 	struct socket *sock = queue->sock;
+
+	if (nvme_is_quic(sock)) {
+		nvme_quic_restore_sock(sock->sk, queue,
+				       queue->quic_data_ready,
+				       queue->quic_state_change,
+				       queue->quic_write_space);
+		return;
+	}
 
 	write_lock_bh(&sock->sk->sk_callback_lock);
 	sock->sk->sk_user_data  = NULL;
@@ -2385,7 +2452,16 @@ static int nvme_tcp_start_queue(struct nvme_ctrl *nctrl, int idx)
 
 	queue->rd_enabled = true;
 	nvme_tcp_init_recv_ctx(queue);
-	nvme_tcp_setup_sock_ops(queue);
+	if (nvme_is_quic(queue->sock)) {
+		queue->quic_data_ready = queue->sock->sk->sk_data_ready;
+		queue->quic_state_change = queue->sock->sk->sk_state_change;
+		queue->quic_write_space = queue->sock->sk->sk_write_space;
+		nvme_quic_setup_sock(queue->sock->sk, queue,
+				     nvme_tcp_data_ready, nvme_tcp_state_change,
+				     nvme_tcp_write_space);
+	} else {
+		nvme_tcp_setup_sock_ops(queue);
+	}
 
 	if (idx) {
 		nvme_tcp_set_queue_io_cpu(queue);
@@ -3294,6 +3370,23 @@ static const struct nvme_ctrl_ops nvme_mptcp_ctrl_ops = {
 	.get_virt_boundary	= nvmf_get_virt_boundary,
 };
 #endif
+#ifdef CONFIG_NVME_QUIC
+static const struct nvme_ctrl_ops nvme_quic_ctrl_ops = {
+	.name			= "quic",
+	.module			= THIS_MODULE,
+	.flags			= NVME_F_FABRICS | NVME_F_BLOCKING,
+	.reg_read32		= nvmf_reg_read32,
+	.reg_read64		= nvmf_reg_read64,
+	.reg_write32		= nvmf_reg_write32,
+	.subsystem_reset	= nvmf_subsystem_reset,
+	.free_ctrl		= nvme_tcp_free_ctrl,
+	.submit_async_event	= nvme_tcp_submit_async_event,
+	.delete_ctrl		= nvme_tcp_delete_ctrl,
+	.get_address		= nvme_tcp_get_address,
+	.stop_ctrl		= nvme_tcp_stop_ctrl,
+	.get_virt_boundary	= nvmf_get_virt_boundary,
+};
+#endif
 
 static bool
 nvme_tcp_existing_controller(struct nvmf_ctrl_options *opts)
@@ -3387,6 +3480,10 @@ static struct nvme_tcp_ctrl *nvme_tcp_alloc_ctrl(struct device *dev,
 #ifdef CONFIG_MPTCP
 	} else if (!strcmp(ctrl->ctrl.opts->transport, "mptcp")) {
 		ops = &nvme_mptcp_ctrl_ops;
+#endif
+#ifdef CONFIG_NVME_QUIC
+	} else if (!strcmp(opts->transport, "quic")) {
+		ops = &nvme_quic_ctrl_ops;
 #endif
 	} else {
 		ret = -EINVAL;
@@ -3486,6 +3583,19 @@ static struct nvmf_transport_ops nvme_mptcp_transport = {
 	.create_ctrl	= nvme_tcp_create_ctrl,
 };
 #endif
+#ifdef CONFIG_NVME_QUIC
+static struct nvmf_transport_ops nvme_quic_transport = {
+	.name		= "quic",
+	.module		= THIS_MODULE,
+	.required_opts	= NVMF_OPT_TRADDR,
+	.allowed_opts	= NVMF_OPT_TRSVCID | NVMF_OPT_RECONNECT_DELAY |
+			  NVMF_OPT_HOST_TRADDR | NVMF_OPT_CTRL_LOSS_TMO |
+			  NVMF_OPT_HDR_DIGEST | NVMF_OPT_DATA_DIGEST |
+			  NVMF_OPT_NR_WRITE_QUEUES | NVMF_OPT_TOS |
+			  NVMF_OPT_HOST_IFACE,
+	.create_ctrl	= nvme_tcp_create_ctrl,
+};
+#endif
 
 static int __init nvme_tcp_init_module(void)
 {
@@ -3517,6 +3627,9 @@ static int __init nvme_tcp_init_module(void)
 #ifdef CONFIG_MPTCP
 	nvmf_register_transport(&nvme_mptcp_transport);
 #endif
+#ifdef CONFIG_NVME_QUIC
+	nvmf_register_transport(&nvme_quic_transport);
+#endif
 	return 0;
 }
 
@@ -3526,6 +3639,9 @@ static void __exit nvme_tcp_cleanup_module(void)
 
 #ifdef CONFIG_MPTCP
 	nvmf_unregister_transport(&nvme_mptcp_transport);
+#endif
+#ifdef CONFIG_NVME_QUIC
+	nvmf_unregister_transport(&nvme_quic_transport);
 #endif
 	nvmf_unregister_transport(&nvme_tcp_transport);
 
@@ -3546,4 +3662,7 @@ MODULE_LICENSE("GPL v2");
 MODULE_ALIAS("nvme-tcp");
 #ifdef CONFIG_MPTCP
 MODULE_ALIAS("nvme-mptcp");
+#endif
+#ifdef CONFIG_NVME_QUIC
+MODULE_ALIAS("nvme-quic");
 #endif
