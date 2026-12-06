@@ -342,9 +342,13 @@ void quic_path_get_param(struct quic_path_group *paths,
 {
 	if (p->remote) {
 		p->disable_active_migration = paths->disable_saddr_alt;
+		p->initial_max_path_id = paths->remote_max_path_id;
+		p->initial_max_path_id_set = paths->remote_mp_enabled;
 		return;
 	}
 	p->disable_active_migration = paths->disable_daddr_alt;
+	p->initial_max_path_id = paths->local_max_path_id;
+	p->initial_max_path_id_set = paths->local_mp_enabled;
 }
 
 void quic_path_set_param(struct quic_path_group *paths,
@@ -352,9 +356,19 @@ void quic_path_set_param(struct quic_path_group *paths,
 {
 	if (p->remote) {
 		paths->disable_saddr_alt = !!p->disable_active_migration;
-		return;
+		paths->remote_max_path_id = p->initial_max_path_id;
+		paths->remote_initial_max_path_id = p->initial_max_path_id;
+		paths->remote_mp_enabled = p->initial_max_path_id_set;
+	} else {
+		paths->disable_daddr_alt = !!p->disable_active_migration;
+		paths->local_max_path_id = min_t(u32, p->initial_max_path_id,
+							 QUIC_MP_MAX_PATHS - 1);
+		paths->local_mp_enabled = p->initial_max_path_id_set;
 	}
-	paths->disable_daddr_alt = !!p->disable_active_migration;
+	paths->max_path_id = min(paths->local_max_path_id,
+				 paths->remote_max_path_id);
+	paths->multipath_enabled = paths->local_mp_enabled &&
+				   paths->remote_mp_enabled;
 }
 
 /* State Machine defined in rfc8899#section-5.2 */

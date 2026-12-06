@@ -1878,6 +1878,98 @@ static int test_notification(int connectfd, int acceptfd)
 	return 0;
 }
 
+static int test_mpquic(void)
+{
+	struct quic_transport_param param = {
+		.initial_max_path_id_set = 1,
+	};
+	struct quic_path_info path = {};
+	struct sockaddr_storage local = {}, remote = {};
+	socklen_t addrlen;
+	int listenfd, connectfd, acceptfd;
+
+	printf("=> MPQUIC Tests\n");
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			 sizeof(param)) ||
+	    setopt_pass(listenfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			 sizeof(param)))
+		return -1;
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0 || do_handshake(connectfd, acceptfd))
+		return -1;
+	path.operation = QUIC_PATH_AVAILABLE;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	printf("[] Negotiate multipath with initial_max_path_id=0\n");
+	close_sockets(connectfd, acceptfd);
+
+	param.initial_max_path_id = 1;
+	if (create_socket_pair(&listenfd, &connectfd))
+		return -1;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			 sizeof(param)) ||
+	    setopt_pass(listenfd, QUIC_SOCKOPT_TRANSPORT_PARAM, &param,
+			 sizeof(param)))
+		return -1;
+	acceptfd = accept_socket(listenfd, connectfd);
+	if (acceptfd < 0 || do_handshake(connectfd, acceptfd))
+		return -1;
+	printf("[] Negotiate one additional path\n");
+
+	addrlen = sizeof(local);
+	if (getsockname(connectfd, (struct sockaddr *)&local, &addrlen)) {
+		printf("getsockname: errno=%d\n", errno);
+		return -1;
+	}
+	addrlen = sizeof(remote);
+	if (getpeername(connectfd, (struct sockaddr *)&remote, &addrlen)) {
+		printf("getpeername: errno=%d\n", errno);
+		return -1;
+	}
+	if (local.ss_family == AF_INET)
+		((struct sockaddr_in *)&local)->sin_port = htons(
+			ntohs(((struct sockaddr_in *)&local)->sin_port) + 1);
+	else if (local.ss_family == AF_INET6)
+		((struct sockaddr_in6 *)&local)->sin6_port = htons(
+			ntohs(((struct sockaddr_in6 *)&local)->sin6_port) + 1);
+	else
+		return -1;
+	memcpy(&path.local_addr, &local, sizeof(local));
+	memcpy(&path.remote_addr, &remote, sizeof(remote));
+	path.path_id = 2;
+	path.operation = QUIC_PATH_OPEN;
+	if (setopt_fail(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	printf("[] Reject path IDs above the negotiated limit\n");
+
+	path.path_id = 1;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	if (echo(connectfd, acceptfd, -1,
+		 MSG_QUIC_STREAM_NEW | MSG_QUIC_STREAM_FIN))
+		return -1;
+	printf("[] Open a path and complete path validation\n");
+
+	path.operation = QUIC_PATH_BACKUP;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	path.operation = QUIC_PATH_AVAILABLE;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	printf("[] Send path status updates\n");
+
+	path.operation = QUIC_PATH_ABANDON;
+	if (setopt_pass(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	if (setopt_fail(connectfd, QUIC_SOCKOPT_PATH, &path, sizeof(path)))
+		return -1;
+	printf("[] Abandon a path and reject reopening its ID\n");
+	close_sockets(connectfd, acceptfd);
+	return 0;
+}
+
 static int test_close(int connectfd, int acceptfd)
 {
 	struct quic_connection_close info = {};
@@ -1945,6 +2037,9 @@ static int func_test(char *argv[])
 		return -1;
 
 	if (test_close(connectfd, acceptfd))
+		return -1;
+
+	if (test_mpquic())
 		return -1;
 
 	close_sockets(connectfd, acceptfd);

@@ -19,6 +19,7 @@ struct quic_packet {
 	struct list_head frame_list; /* Frames to pack into packet for send */
 	struct sk_buff *head;        /* Head skb for packet bundling on send */
 	u32 version;   /* QUIC version used/selected during handshake */
+	u32 path_id;   /* RFC 10069 path ID for the current 1-RTT packet */
 	u16 overhead;  /* QUIC header length excluding frames */
 	u16 padding;   /* Total padding bytes to append after frames */
 	u16 frames;    /* Number of ack-eliciting frames */
@@ -32,7 +33,7 @@ struct quic_packet {
 	u8 non_probing:1;     /* Packet contains non-probing frames */
 	u8 has_sack:1;        /* Packet contains ACK frames */
 	u8 ipfragok:1;        /* Allow IP fragmentation */
-	u8 path:1;            /* Path identifier used to send this packet */
+	u8 path;              /* Path slot used to send this packet */
 	u8 last:1;            /* No more frame can be appended */
 	u8 taglen;            /* Tag length for short header packets */
 	u8 level;             /* Encryption level used */
@@ -42,6 +43,7 @@ struct quic_packet_sent {
 	struct list_head list; /* Link in sent packet list for ACK tracking */
 	u64 sent_time;         /* Timestamp when packet was sent */
 	s64 number;            /* Packet number */
+	u32 path_id;           /* RFC 10069 path ID for Application packets */
 	u8  level;             /* Packet number space */
 	u8  gap:1;             /* Gap in sent list after this packet */
 	u8  ecn:2;             /* ECN bits */

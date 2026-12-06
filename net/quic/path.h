@@ -15,6 +15,7 @@
 #define QUIC_MAX_UDP_PAYLOAD	65527
 
 #define QUIC_PATH_ENTROPY_LEN	8
+#define QUIC_PATH_SLOTS		(QUIC_MP_MAX_PATHS + 1)
 
 #define QUIC_PMTUD_RAISE_TIMER_FACTOR	30
 
@@ -59,6 +60,19 @@ struct quic_udp_sock {
 struct quic_path {
 	union quic_addr daddr; /* Destination address */
 	union quic_addr saddr; /* Source address */
+	struct flowi fl;       /* Cached route for this path */
+	u8 entropy[QUIC_PATH_ENTROPY_LEN];
+	u32 ampl_sndlen;
+	u32 ampl_rcvlen;
+	u64 status_seq;
+	u64 peer_status_seq;
+	u8 abandoned:1;
+	u8 used:1;
+	u8 backup:1;
+	u8 peer_backup:1;
+	u8 peer_status_seen:1;
+	u8 validated:1;
+	u8 blocked:1;
 
 	/* Wrapped UDP socket for receiving QUIC */
 	struct quic_udp_sock *udp_sk;
@@ -74,7 +88,7 @@ struct quic_path_group {
 
 	/* Path validation (rfc9000#section-8.2) */
 	u8 entropy[QUIC_PATH_ENTROPY_LEN]; /* Entropy for PATH_CHALLENGE */
-	struct quic_path path[2]; /* Active path (0) and alternate path (1) */
+	struct quic_path path[QUIC_PATH_SLOTS]; /* Slot 1 remains migration-only */
 	seqcount_t path_seq;      /* Protects path[0] during swap */
 	struct flowi fl;          /* Flow info from routing decisions */
 
@@ -107,6 +121,13 @@ struct quic_path_group {
 	u8 disable_saddr_alt:1; /* Remote disable_active_migration parameter */
 	u8 disable_daddr_alt:1; /* Local disable_active_migration parameter */
 	u8 pref_addr:1; /* Preferred address offered (rfc9000#section-18.2) */
+	u8 multipath_enabled:1; /* RFC 10069 negotiated */
+	u8 local_mp_enabled:1;
+	u8 remote_mp_enabled:1;
+	u32 local_max_path_id;
+	u32 remote_max_path_id;
+	u32 remote_initial_max_path_id;
+	u32 max_path_id;
 	u8 alt_probes;  /* Number of PATH_CHALLENGE probes sent */
 	u8 alt_state;   /* Connection migration state (see above) */
 };
@@ -115,6 +136,24 @@ static inline union quic_addr *quic_path_saddr(struct quic_path_group *paths,
 					       u8 path)
 {
 	return &paths->path[path].saddr;
+}
+
+static inline u8 quic_path_slot(u32 path_id)
+{
+	return path_id ? path_id + 1 : 0;
+}
+
+static inline u32 quic_path_id_from_slot(u8 path_slot)
+{
+	return path_slot > 1 ? path_slot - 1 : 0;
+}
+
+static inline struct quic_path *quic_path_by_id(struct quic_path_group *paths,
+						 u32 path_id)
+{
+	if (path_id >= QUIC_MP_MAX_PATHS)
+		return NULL;
+	return &paths->path[quic_path_slot(path_id)];
 }
 
 static inline void quic_path_set_saddr(struct quic_path_group *paths, u8 path,

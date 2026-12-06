@@ -60,6 +60,7 @@ struct quic_gap_ack_block {
  *   - From base_pn to max_pn_seen
  */
 struct quic_pnspace {
+	u32 path_id; /* RFC 10069 path for this Application PN space */
 	/* ECN counters indexed by dir and ECN codepoint (ECT1, ECT0, CE) */
 	u64 ecn_count[QUIC_ECN_DIR_MAX][QUIC_ECN_MAX];
 	unsigned long *pn_map; /* Received PN bitmap for ACK generation */
@@ -67,6 +68,7 @@ struct quic_pnspace {
 	u8  need_sack;         /* Flag indicating a SACK frame should be sent */
 	u8  sack_path;         /* Path used for sending the SACK frame */
 	u8  sack_pending;      /* Delayed ACK pending */
+	u8  pto_count;         /* PTO backoff for this path */
 
 	s64 last_max_pn_seen; /* Largest PN seen before pn_map advance */
 	u64 last_max_pn_time; /* Timestamp last_max_pn_seen was received */
@@ -198,4 +200,4 @@ int quic_pnspace_check(struct quic_pnspace *space, s64 pn);
 int quic_pnspace_mark(struct quic_pnspace *space, s64 pn, gfp_t gfp);
 
 void quic_pnspace_free(struct quic_pnspace *space);
-int quic_pnspace_init(struct quic_pnspace *space);
+int quic_pnspace_init(struct quic_pnspace *space, gfp_t gfp);

@@ -65,10 +65,10 @@ bool quic_conn_id_token_exists(struct quic_conn_id_set *id_set, u8 *token)
 	    !crypto_memneq(dcid->token, token, QUIC_CONN_ID_TOKEN_LEN))
 		return true;
 
-	/* Check all CIDs up to (but not including) the last used. */
+	/* Check all CIDs, including IDs associated with additional paths. */
 	list_for_each_entry(common, &id_set->head, list) {
 		if (common == last_used)
-			break;
+			continue;
 		dcid = (struct quic_dest_conn_id *)common;
 		if (memchr_inv(dcid->token, 0, QUIC_CONN_ID_TOKEN_LEN) &&
 		    !crypto_memneq(dcid->token, token, QUIC_CONN_ID_TOKEN_LEN))
@@ -112,11 +112,52 @@ static void quic_conn_id_del(struct quic_common_conn_id *common)
 	quic_source_conn_id_free((struct quic_source_conn_id *)common);
 }
 
+static struct quic_common_conn_id *
+quic_conn_id_common_find(struct quic_conn_id_set *id_set, u32 path_id,
+			 u32 number)
+{
+	struct quic_common_conn_id *common;
+
+	list_for_each_entry(common, &id_set->head, list) {
+		if (common->path_id > path_id)
+			break;
+		if (common->path_id == path_id && common->number == number)
+			return common;
+	}
+	return NULL;
+}
+
+static void quic_conn_id_path_count_update(struct quic_conn_id_set *id_set,
+					   u32 path_id)
+{
+	struct quic_common_conn_id *common;
+	u32 first, number;
+
+	id_set->path_count[path_id] = 0;
+	id_set->path_use_count[path_id] = 0;
+	first = quic_conn_id_first_number_path(id_set, path_id);
+	if (first == U32_MAX)
+		return;
+
+	for (number = first; ; number++) {
+		common = quic_conn_id_common_find(id_set, path_id, number);
+		if (!common)
+			break;
+		if (id_set->path_count[path_id] < U8_MAX)
+			id_set->path_count[path_id]++;
+		if (!common->dead && id_set->path_use_count[path_id] < U8_MAX)
+			id_set->path_use_count[path_id]++;
+		if (number == U32_MAX)
+			break;
+	}
+}
+
 /* Add a connection ID with sequence number and associated private data to the
  * connection ID set.
  */
 int quic_conn_id_add(struct quic_conn_id_set *id_set,
-		     struct quic_conn_id *conn_id, u32 number, void *data,
+		     struct quic_conn_id *conn_id, u32 number, u32 path_id,
+		     void *data,
 		     gfp_t gfp)
 {
 	struct quic_source_conn_id *s_conn_id, *pos;
@@ -127,10 +168,13 @@ int quic_conn_id_add(struct quic_conn_id_set *id_set,
 	struct list_head *list;
 	struct net *net;
 
-	/* Locate insertion point to keep list ordered by number. */
+	if (path_id >= QUIC_MP_MAX_PATHS)
+		return -EINVAL;
+
+	/* Keep the list ordered by path ID and then by sequence number. */
 	list = &id_set->head;
 	list_for_each_entry(common, list, list) {
-		if (number == common->number) {
+		if (number == common->number && path_id == common->path_id) {
 			if (quic_conn_id_cmp(&common->id, conn_id))
 				return -EINVAL;
 			if (!id_set->source && data) {
@@ -141,7 +185,8 @@ int quic_conn_id_add(struct quic_conn_id_set *id_set,
 			}
 			return 0; /* Ignore if it already exists on the list. */
 		}
-		if (number < common->number) {
+		if (path_id < common->path_id ||
+		    (path_id == common->path_id && number < common->number)) {
 			list = &common->list;
 			break;
 		}
@@ -154,6 +199,7 @@ int quic_conn_id_add(struct quic_conn_id_set *id_set,
 		return -ENOMEM;
 	common->id = *conn_id;
 	common->number = number;
+	common->path_id = path_id;
 	if (!id_set->source) {
 		/* For destination connection IDs, copy the stateless reset
 		 * token if available.
@@ -192,19 +238,13 @@ int quic_conn_id_add(struct quic_conn_id_set *id_set,
 	}
 	list_add_tail(&common->list, list);
 
-	if (number == quic_conn_id_last_number(id_set) + 1) {
-		if (!id_set->active)
-			id_set->active = common;
-		id_set->count++;
-		id_set->use_count++;
-
-		/* Increment count for consecutive following IDs. */
-		list_for_each_entry_continue(common, &id_set->head, list) {
-			if (common->number != ++number)
-				break;
-			id_set->count++;
-			id_set->use_count++;
-		}
+	if (!id_set->path_active[path_id])
+		id_set->path_active[path_id] = common;
+	quic_conn_id_path_count_update(id_set, path_id);
+	if (!path_id) {
+		id_set->active = id_set->path_active[0];
+		id_set->count = id_set->path_count[0];
+		id_set->use_count = id_set->path_use_count[0];
 	}
 	return 0;
 }
@@ -220,9 +260,9 @@ void quic_conn_id_retire(struct quic_conn_id_set *id_set, u32 number)
 
 	list = &id_set->head;
 	list_for_each_entry(common, list, list) {
-		if (common->number > number)
+		if (common->path_id || common->number > number)
 			break;
-		if (common->number == number) {
+		if (!common->path_id && common->number == number) {
 			if (common->dead)
 				return;
 			retired = common;
@@ -252,17 +292,78 @@ void quic_conn_id_retire(struct quic_conn_id_set *id_set, u32 number)
 		id_set->active = common;
 	if (id_set->alt == retired)
 		id_set->alt = common;
+	id_set->path_active[0] = id_set->active;
+	quic_conn_id_path_count_update(id_set, 0);
+	id_set->count = id_set->path_count[0];
+	id_set->use_count = id_set->path_use_count[0];
+}
+
+void quic_conn_id_retire_path(struct quic_conn_id_set *id_set, u32 path_id,
+			      u32 number)
+{
+	struct quic_common_conn_id *common, *tmp, *retired;
+
+	if (!path_id) {
+		quic_conn_id_retire(id_set, number);
+		return;
+	}
+	if (path_id >= QUIC_MP_MAX_PATHS)
+		return;
+
+	retired = quic_conn_id_common_find(id_set, path_id, number);
+	if (!retired || retired->dead)
+		return;
+	retired->dead = true;
+	if (id_set->path_active[path_id] == retired)
+		id_set->path_active[path_id] = NULL;
+
+	list_for_each_entry_safe(common, tmp, &id_set->head, list) {
+		if (common->path_id != path_id)
+			continue;
+		if (!common->dead)
+			break;
+		if (id_set->path_active[path_id] == common)
+			id_set->path_active[path_id] = NULL;
+		quic_conn_id_del(common);
+	}
+
+	if (!id_set->path_active[path_id]) {
+		list_for_each_entry(common, &id_set->head, list) {
+			if (common->path_id == path_id && !common->dead) {
+				id_set->path_active[path_id] = common;
+				break;
+			}
+		}
+	}
+	quic_conn_id_path_count_update(id_set, path_id);
 }
 
 struct quic_conn_id *quic_conn_id_find(struct quic_conn_id_set *id_set,
 				       u32 number)
 {
+	return quic_conn_id_find_path(id_set, 0, number);
+}
+
+struct quic_conn_id *quic_conn_id_find_path(struct quic_conn_id_set *id_set,
+					    u32 path_id, u32 number)
+{
 	struct quic_common_conn_id *common;
 
+	common = quic_conn_id_common_find(id_set, path_id, number);
+	return common ? &common->id : NULL;
+}
+
+struct quic_conn_id *quic_conn_id_find_id(struct quic_conn_id_set *id_set,
+					  const u8 *id, u8 len)
+{
+	struct quic_common_conn_id *common;
+
+	if (len > QUIC_CONN_ID_MAX_LEN)
+		return NULL;
+
 	list_for_each_entry(common, &id_set->head, list) {
-		if (common->number > number)
-			break;
-		if (common->number == number)
+		if (common->id.len == len &&
+		    !memcmp(common->id.data, id, len))
 			return &common->id;
 	}
 	return NULL;
@@ -280,12 +381,23 @@ void quic_conn_id_update_active(struct quic_conn_id_set *id_set, u32 number)
 	quic_conn_id_set_active(id_set, conn_id);
 }
 
+struct quic_conn_id *quic_conn_id_active_path(struct quic_conn_id_set *id_set,
+					      u32 path_id)
+{
+	if (path_id >= QUIC_MP_MAX_PATHS || !id_set->path_active[path_id])
+		return NULL;
+	return &id_set->path_active[path_id]->id;
+}
+
 void quic_conn_id_set_init(struct quic_conn_id_set *id_set, bool source)
 {
 	id_set->entry_size = source ? sizeof(struct quic_source_conn_id) :
 				      sizeof(struct quic_dest_conn_id);
 	id_set->source = source;
 	INIT_LIST_HEAD(&id_set->head);
+	memset(id_set->path_active, 0, sizeof(id_set->path_active));
+	memset(id_set->path_count, 0, sizeof(id_set->path_count));
+	memset(id_set->path_use_count, 0, sizeof(id_set->path_use_count));
 }
 
 void quic_conn_id_set_free(struct quic_conn_id_set *id_set)
@@ -298,6 +410,9 @@ void quic_conn_id_set_free(struct quic_conn_id_set *id_set)
 	id_set->use_count = 0;
 	id_set->alt = NULL;
 	id_set->active = NULL;
+	memset(id_set->path_active, 0, sizeof(id_set->path_active));
+	memset(id_set->path_count, 0, sizeof(id_set->path_count));
+	memset(id_set->path_use_count, 0, sizeof(id_set->path_use_count));
 }
 
 void quic_conn_id_get_param(struct quic_conn_id_set *id_set,

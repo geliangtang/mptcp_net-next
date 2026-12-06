@@ -79,6 +79,7 @@ struct quic_stream_info {
 #define QUIC_SOCKOPT_SESSION_TICKET			12
 #define QUIC_SOCKOPT_CRYPTO_SECRET			13
 #define QUIC_SOCKOPT_TRANSPORT_PARAM_EXT		14
+#define QUIC_SOCKOPT_PATH				15
 
 #define QUIC_VERSION_V1			0x1
 #define QUIC_VERSION_V2			0x6b3343cf
@@ -102,6 +103,9 @@ struct quic_transport_param {
 	__u64	max_stream_data_bidi_local;
 	__u64	max_stream_data_bidi_remote;
 	__u64	max_stream_data_uni;
+	/* RFC 10069: advertise the largest supported QUIC path ID. */
+	__u32	initial_max_path_id;
+	__u8	initial_max_path_id_set;
 };
 
 struct quic_config {
@@ -143,6 +147,21 @@ struct quic_connection_id_info {
 	__u8	reserved[3];
 	__u32	active;
 	__u32	prior_to;
+};
+
+enum quic_path_operation {
+	QUIC_PATH_OPEN = 1,
+	QUIC_PATH_ABANDON,
+	QUIC_PATH_BACKUP,
+	QUIC_PATH_AVAILABLE,
+};
+
+struct quic_path_info {
+	__u32	path_id;
+	__u8	operation;
+	__u8	reserved[3];
+	struct __kernel_sockaddr_storage local_addr;
+	struct __kernel_sockaddr_storage remote_addr;
 };
 
 struct quic_event_option {

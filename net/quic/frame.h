@@ -43,7 +43,17 @@ enum {
 	QUIC_FRAME_HANDSHAKE_DONE = 0x1e,
 	QUIC_FRAME_DATAGRAM = 0x30, /* RFC 9221 */
 	QUIC_FRAME_DATAGRAM_LEN = 0x31,
-	QUIC_FRAME_MAX = QUIC_FRAME_DATAGRAM_LEN,
+	QUIC_FRAME_PATH_ACK = 0x3e,
+	QUIC_FRAME_PATH_ACK_ECN = 0x3f,
+	QUIC_FRAME_PATH_ABANDON = 0x3e75,
+	QUIC_FRAME_PATH_STATUS_BACKUP = 0x3e76,
+	QUIC_FRAME_PATH_STATUS_AVAILABLE = 0x3e77,
+	QUIC_FRAME_PATH_NEW_CONNECTION_ID = 0x3e78,
+	QUIC_FRAME_PATH_RETIRE_CONNECTION_ID = 0x3e79,
+	QUIC_FRAME_MAX_PATH_ID = 0x3e7a,
+	QUIC_FRAME_PATHS_BLOCKED = 0x3e7b,
+	QUIC_FRAME_PATH_CIDS_BLOCKED = 0x3e7c,
+	QUIC_FRAME_MAX = QUIC_FRAME_PATH_CIDS_BLOCKED,
 };
 
 enum {
@@ -67,6 +77,7 @@ enum {
 	QUIC_TRANSPORT_PARAM_VERSION_INFORMATION = 0x0011,
 	QUIC_TRANSPORT_PARAM_MAX = QUIC_TRANSPORT_PARAM_VERSION_INFORMATION,
 	QUIC_TRANSPORT_PARAM_MAX_DATAGRAM_FRAME_SIZE = 0x0020,
+	QUIC_TRANSPORT_PARAM_INITIAL_MAX_PATH_ID = 0x003e,
 	QUIC_TRANSPORT_PARAM_GREASE_QUIC_BIT = 0x2ab2,
 	QUIC_TRANSPORT_PARAM_DISABLE_1RTT_ENCRYPTION = 0xbaad,
 };
@@ -79,6 +90,16 @@ struct quic_msginfo {
 	u8 level;  /* Encryption level for this frame */
 };
 
+struct quic_ack_info {
+	u32 path_id;
+	u8 level;
+};
+
+struct quic_path_cid_info {
+	u32 path_id;
+	u64 value; /* Retire Prior To or sequence number */
+};
+
 /* Arguments passed to create a PING frame */
 struct quic_probeinfo {
 	u16 size; /* Size of the PING packet */
@@ -88,9 +109,9 @@ struct quic_probeinfo {
 /* Operations for creating, processing, and acknowledging QUIC frames */
 struct quic_frame_ops {
 	struct quic_frame *(*frame_create)(struct sock *sk, void *data,
-					   u8 type, gfp_t gfp);
+					   u64 type, gfp_t gfp);
 	int (*frame_process)(struct sock *sk, struct quic_frame *frame,
-			     u8 type, gfp_t gfp);
+			     u64 type, gfp_t gfp);
 	void (*frame_ack)(struct sock *sk, struct quic_frame *frame,
 			  gfp_t gfp);
 	u8 frame_attr;
@@ -124,10 +145,11 @@ struct quic_frame {
 		u16 padding;     /* TX: padding bytes to append after frame */
 	};
 	u8  level;   /* Packet number space: Initial, Handshake, or App */
-	u8  type;    /* Frame type identifier */
+	u64 type;    /* Frame type identifier */
 	u16 bytes;   /* Number of user data bytes */
 	u16 dlen;    /* Length of the data buffer */
 	u16 len;     /* Total frame length including appended fragments */
+	u32 path_id; /* Path associated with PATH_ACK */
 
 	u8  ack_eliciting:1; /* Frame requires acknowledgment */
 	u8  transmitted:1;   /* Frame is in the transmitted queue */
@@ -135,48 +157,50 @@ struct quic_frame {
 	u8  nodelay:1;       /* Frame bypasses Nagle's algorithm for sending */
 	u8  dgram:1;         /* Frame represents a datagram message (RX only) */
 	u8  event:1;         /* Frame represents an event (RX only) */
-	u8  path:1;          /* Path index used to send this frame */
+	u8  path;            /* Path slot used to send this frame */
 	u8  last:1;          /* No frame can be appended after this one */
 };
 
-static inline bool quic_frame_dgram(u8 type)
+static inline bool quic_frame_dgram(u64 type)
 {
 	return type == QUIC_FRAME_DATAGRAM || type == QUIC_FRAME_DATAGRAM_LEN;
 }
 
-static inline bool quic_frame_stream(u8 type)
+static inline bool quic_frame_stream(u64 type)
 {
 	return type >= QUIC_FRAME_STREAM && type < QUIC_FRAME_MAX_DATA;
 }
 
-static inline bool quic_frame_sack(u8 type)
+static inline bool quic_frame_sack(u64 type)
 {
-	return type == QUIC_FRAME_ACK || type == QUIC_FRAME_ACK_ECN;
+	return type == QUIC_FRAME_ACK || type == QUIC_FRAME_ACK_ECN ||
+	       type == QUIC_FRAME_PATH_ACK ||
+	       type == QUIC_FRAME_PATH_ACK_ECN;
 }
 
-static inline bool quic_frame_ping(u8 type)
+static inline bool quic_frame_ping(u64 type)
 {
 	return type == QUIC_FRAME_PING;
 }
 
-static inline bool quic_frame_crypto(u8 type)
+static inline bool quic_frame_crypto(u64 type)
 {
 	return type == QUIC_FRAME_CRYPTO;
 }
 
-static inline bool quic_frame_close(u8 type)
+static inline bool quic_frame_close(u64 type)
 {
 	return type == QUIC_FRAME_CONNECTION_CLOSE ||
 	       type == QUIC_FRAME_CONNECTION_CLOSE_APP;
 }
 
-static inline bool quic_frame_path_validating(u8 type)
+static inline bool quic_frame_path_validating(u64 type)
 {
 	return type == QUIC_FRAME_PATH_CHALLENGE ||
 	       type == QUIC_FRAME_PATH_RESPONSE;
 }
 
-static inline bool quic_frame_recv_ctrl(u8 type)
+static inline bool quic_frame_recv_ctrl(u64 type)
 {
 	return type == QUIC_FRAME_STOP_SENDING ||
 	       type == QUIC_FRAME_MAX_STREAM_DATA;
@@ -205,10 +229,10 @@ struct quic_frame *quic_frame_alloc(u16 size, u8 *data, gfp_t gfp);
 struct quic_frame *quic_frame_get(struct quic_frame *frame);
 void quic_frame_put(struct quic_frame *frame);
 
-struct quic_frame *quic_frame_create(struct sock *sk, u8 type, void *data,
+struct quic_frame *quic_frame_create(struct sock *sk, u64 type, void *data,
 				     gfp_t gfp);
 int quic_frame_process(struct sock *sk, struct quic_frame *frame, gfp_t gfp);
 void quic_frame_ack(struct sock *sk, struct quic_frame *frame, gfp_t gfp);
 
-bool quic_frame_retransmittable(u8 type);
-bool quic_frame_ack_eliciting(u8 type);
+bool quic_frame_retransmittable(u64 type);
+bool quic_frame_ack_eliciting(u64 type);

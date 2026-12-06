@@ -99,7 +99,10 @@ struct quic_sock {
 	struct quic_conn_id_set		dest;
 	struct quic_path_group		paths;
 	struct quic_cong		cong;
+	struct quic_cong		app_cong[QUIC_MP_MAX_PATHS - 1];
+	bool				app_cong_init[QUIC_MP_MAX_PATHS - 1];
 	struct quic_pnspace		*space[QUIC_PNSPACE_MAX];
+	struct quic_pnspace		*app_space[QUIC_MP_MAX_PATHS - 1];
 	struct quic_crypto		*crypto[QUIC_CRYPTO_MAX];
 
 	struct quic_outqueue		outq;
@@ -173,9 +176,36 @@ static inline struct quic_cong *quic_cong(const struct sock *sk)
 	return &quic_sk(sk)->cong;
 }
 
+static inline struct quic_cong *quic_cong_path(const struct sock *sk,
+						       u32 path_id)
+{
+	if (!path_id || path_id >= QUIC_MP_MAX_PATHS ||
+	    !quic_sk(sk)->app_cong_init[path_id - 1])
+		return quic_cong(sk);
+	return &quic_sk(sk)->app_cong[path_id - 1];
+}
+
 static inline struct quic_pnspace *quic_pnspace(const struct sock *sk, u8 level)
 {
 	return quic_sk(sk)->space[level % QUIC_CRYPTO_EARLY];
+}
+
+static inline struct quic_pnspace *
+quic_pnspace_path(const struct sock *sk, u32 path_id)
+{
+	if (path_id >= QUIC_MP_MAX_PATHS)
+		return NULL;
+	if (!path_id)
+		return quic_pnspace(sk, QUIC_CRYPTO_APP);
+	return quic_sk(sk)->app_space[path_id - 1];
+}
+
+static inline struct quic_pnspace *
+quic_pnspace_level_path(const struct sock *sk, u8 level, u32 path_id)
+{
+	if (level % QUIC_CRYPTO_EARLY == QUIC_CRYPTO_APP)
+		return quic_pnspace_path(sk, path_id);
+	return quic_pnspace(sk, level);
 }
 
 static inline struct quic_crypto *quic_crypto(const struct sock *sk, u8 level)
@@ -250,6 +280,9 @@ struct sock *quic_listen_sock_lookup(struct sk_buff *skb, union quic_addr *sa,
 struct sock *quic_sock_lookup(struct sk_buff *skb, union quic_addr *sa,
 			      union quic_addr *da, struct sock *usk,
 			      struct quic_conn_id *dcid);
+
+struct quic_pnspace *quic_pnspace_create_path(struct sock *sk, u32 path_id,
+					      gfp_t gfp);
 
 bool quic_listen_sock_switch(struct sk_buff *skb, struct quic_data *alpns);
 bool quic_accept_sock_exists(struct sock *sk, struct sk_buff *skb);
