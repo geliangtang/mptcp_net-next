@@ -271,11 +271,11 @@ init()
 		local key
 
 		keyctl clear @s
-		key=$(nvme gen-tls-key)
-		nvme check-tls-key --subsysnqn="${nqn}" -i -d "${key}"
-		nvme check-tls-key \
+		key=$(nvme keys gen-tls-psk)
+		nvme keys insert-tls-psk --subsysnqn="${nqn}" -d "${key}"
+		nvme keys insert-tls-psk \
 			--subsysnqn=nqn.2014-08.org.nvmexpress.discovery \
-			-i -d "${key}"
+			-d "${key}"
 		keyctl list %:.nvme
 		keyctl show
 
