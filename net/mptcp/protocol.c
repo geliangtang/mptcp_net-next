@@ -165,17 +165,7 @@ static bool __mptcp_try_coalesce(struct sock *sk, struct sk_buff *to,
 				 struct sk_buff *from, bool *fragstolen,
 				 int *delta)
 {
-	struct mptcp_sock *msk = mptcp_sk(sk);
 	int limit = READ_ONCE(sk->sk_rcvbuf);
-
-	/* Do not merge across a pending DATA_FIN: that would build an skb
-	 * straddling rcv_data_fin_seq, and mptcp_post_data_fin() would then
-	 * drop the valid pre-DATA_FIN bytes along with the post-FIN ones.
-	 */
-	if (READ_ONCE(msk->rcv_data_fin) &&
-	    before64(MPTCP_SKB_CB(to)->map_seq, READ_ONCE(msk->rcv_data_fin_seq)) &&
-	    after64(MPTCP_SKB_CB(from)->end_seq, READ_ONCE(msk->rcv_data_fin_seq)))
-		return false;
 
 	if (unlikely(MPTCP_SKB_CB(to)->cant_coalesce) ||
 	    MPTCP_SKB_CB(from)->offset ||
@@ -490,12 +480,6 @@ static bool __mptcp_move_skb(struct sock *sk, struct sk_buff *skb)
 
 	mptcp_borrow_fwdmem(sk, skb);
 
-	if (!after64(MPTCP_SKB_CB(skb)->end_seq, msk->ack_seq)) {
-		MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_DUPDATA);
-		mptcp_drop(sk, skb);
-		return false;
-	}
-
 	if (unlikely(mptcp_post_data_fin(sk, skb))) {
 		MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_DATAFINDROP);
 		mptcp_drop(sk, skb);
@@ -525,15 +509,20 @@ insert:
 		return false;
 	}
 
-	/* Partial packet: end_seq is past ack_seq (checked above), map_seq is
-	 * before it, so trim the already-received prefix and insert the rest.
-	 */
-	copy_len = MPTCP_SKB_CB(skb)->end_seq - msk->ack_seq;
-	MPTCP_SKB_CB(skb)->offset += msk->ack_seq -
-				     MPTCP_SKB_CB(skb)->map_seq;
-	MPTCP_SKB_CB(skb)->map_seq += msk->ack_seq -
-				      MPTCP_SKB_CB(skb)->map_seq;
-	goto insert;
+	/* Partial packet */
+	if (after64(MPTCP_SKB_CB(skb)->end_seq, msk->ack_seq)) {
+		copy_len = MPTCP_SKB_CB(skb)->end_seq - msk->ack_seq;
+		MPTCP_SKB_CB(skb)->offset += msk->ack_seq -
+					     MPTCP_SKB_CB(skb)->map_seq;
+		MPTCP_SKB_CB(skb)->map_seq += msk->ack_seq -
+					      MPTCP_SKB_CB(skb)->map_seq;
+		goto insert;
+	}
+
+	/* Completely old data */
+	MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_DUPDATA);
+	mptcp_drop(sk, skb);
+	return false;
 }
 
 static void mptcp_stop_rtx_timer(struct sock *sk)
@@ -746,7 +735,6 @@ static void mptcp_check_data_fin(struct sock *sk)
 {
 	struct mptcp_sock *msk = mptcp_sk(sk);
 	u64 rcv_data_fin_seq;
-	struct sk_buff *skb;
 
 	/* Need to ack a DATA_FIN received from a peer while this side
 	 * of the connection is in ESTABLISHED, FIN_WAIT1, or FIN_WAIT2.
@@ -770,17 +758,6 @@ static void mptcp_check_data_fin(struct sock *sk)
 
 		WRITE_ONCE(msk->ack_seq, msk->ack_seq + 1);
 		WRITE_ONCE(msk->rcv_data_fin, 0);
-
-		/* ack_seq caught up with the DATA_FIN, so the OFO queue holds
-		 * only post-DATA_FIN skbs: drop them instead of leaving them
-		 * stranded until destroy.
-		 */
-		while ((skb = skb_rb_first(&msk->out_of_order_queue))) {
-			rb_erase(&skb->rbnode, &msk->out_of_order_queue);
-			MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_DATAFINDROP);
-			mptcp_drop(sk, skb);
-		}
-		msk->ooo_last_skb = NULL;
 
 		switch (sk->sk_state) {
 		case TCP_ESTABLISHED:
@@ -953,17 +930,17 @@ static bool __mptcp_ofo_queue(struct mptcp_sock *msk)
 		p = rb_next(p);
 		rb_erase(&skb->rbnode, &msk->out_of_order_queue);
 
-		if (unlikely(!after64(MPTCP_SKB_CB(skb)->end_seq,
-				      msk->ack_seq))) {
-			mptcp_drop(sk, skb);
-			MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_DUPDATA);
-			continue;
-		}
-
 		/* The DATA_FIN may have arrived after this skb was queued. */
 		if (unlikely(mptcp_post_data_fin(sk, skb))) {
 			MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_DATAFINDROP);
 			mptcp_drop(sk, skb);
+			continue;
+		}
+
+		if (unlikely(!after64(MPTCP_SKB_CB(skb)->end_seq,
+				      msk->ack_seq))) {
+			mptcp_drop(sk, skb);
+			MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_DUPDATA);
 			continue;
 		}
 
