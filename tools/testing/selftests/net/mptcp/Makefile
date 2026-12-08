@@ -23,6 +23,8 @@ TEST_PROGS := \
 	userspace_pm.sh \
 # end of TEST_PROGS
 
+TEST_GEN_PROGS := mptcp_errqueue
+
 TEST_GEN_FILES := \
 	mptcp_connect \
 	mptcp_diag \
