@@ -5756,3 +5756,8 @@ int __init mptcp_proto_v6_init(void)
 	return err;
 }
 #endif
+
+u32 mptcp_sk_copied_seq(struct sock *sk)
+{
+	return READ_ONCE(mptcp_sk(sk)->copied_seq);
+}

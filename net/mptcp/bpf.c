@@ -554,3 +554,26 @@ static int __init mptcp_bpf_v4_build_proto(void)
 	return 0;
 }
 late_initcall(mptcp_bpf_v4_build_proto);
+
+#if IS_ENABLED(CONFIG_BPF_STREAM_PARSER)
+int mptcp_bpf_strp_read_sock(struct strparser *strp, read_descriptor_t *desc,
+			     sk_read_actor_t recv_actor)
+{
+	struct sk_psock *psock = container_of(strp, struct sk_psock, strp);
+	struct sock *sk = strp->sk;
+	struct mptcp_sock *msk;
+	int copied;
+	u32 seq;
+
+	msk = mptcp_sk(sk);
+	seq = READ_ONCE(msk->copied_seq);
+
+	/* A native reader can advance the cursor between parser callbacks. */
+	if (unlikely(psock->copied_seq != seq))
+		psock->copied_seq = seq;
+	copied = mptcp_read_sock_noack(sk, desc, recv_actor,
+				       &psock->copied_seq);
+	WRITE_ONCE(msk->copied_seq, psock->copied_seq);
+	return copied;
+}
+#endif /* CONFIG_BPF_STREAM_PARSER */
