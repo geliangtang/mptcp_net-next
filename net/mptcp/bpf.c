@@ -357,6 +357,12 @@ static int __init bpf_mptcp_kfunc_init(void)
 }
 late_initcall(bpf_mptcp_kfunc_init);
 
+static int mptcp_bpf_recvmsg(struct sock *sk, struct msghdr *msg, size_t len,
+			     int flags)
+{
+	return __tcp_bpf_recvmsg(sk, msg, len, flags, mptcp_recvmsg);
+}
+
 enum {
 	MPTCP_BPF_IPV4,
 	MPTCP_BPF_IPV6,
@@ -379,6 +385,7 @@ static void mptcp_bpf_rebuild_protos(struct proto prot[MPTCP_BPF_NUM_CFGS],
 	prot[MPTCP_BPF_BASE]			= *base;
 	prot[MPTCP_BPF_BASE].destroy		= sock_map_destroy;
 	prot[MPTCP_BPF_BASE].close		= sock_map_close;
+	prot[MPTCP_BPF_BASE].recvmsg		= mptcp_bpf_recvmsg;
 	prot[MPTCP_BPF_BASE].sock_is_readable	= sk_msg_is_readable;
 
 	prot[MPTCP_BPF_TX]			= prot[MPTCP_BPF_BASE];
