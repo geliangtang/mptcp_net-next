@@ -401,11 +401,15 @@ static int mptcp_bpf_recvmsg_parser(struct sock *sk, struct msghdr *msg,
 
 	lock_sock(sk);
 	copied = __tcp_bpf_recvmsg_parser(psock, msg, len, flags, &seq);
-	if (!peek && copied > 0 && seq) {
-		if (READ_ONCE(psock->progs.stream_parser))
-			mptcp_bpf_read_complete(sk, seq);
-		else
-			mptcp_bpf_consume(sk, seq);
+	if (copied >= 0) {
+		if (!peek && seq) {
+			if (READ_ONCE(psock->progs.stream_parser))
+				mptcp_bpf_read_complete(sk, seq);
+			else
+				mptcp_bpf_consume(sk, seq);
+		}
+	} else if (copied == -EAGAIN && mptcp_pending_eof(sk, NULL)) {
+		copied = 0;
 	}
 
 	release_sock(sk);
