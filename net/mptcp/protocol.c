@@ -750,14 +750,14 @@ static void mptcp_check_data_fin(struct sock *sk)
 	 */
 
 	if (mptcp_pending_data_fin(sk, &rcv_data_fin_seq)) {
-		WRITE_ONCE(msk->ack_seq, msk->ack_seq + 1);
-		WRITE_ONCE(msk->rcv_data_fin, 0);
-
 		WRITE_ONCE(sk->sk_shutdown, sk->sk_shutdown | RCV_SHUTDOWN);
 		/* on fallback, also emulated after a reset: check for a FIN */
 		if (mptcp_check_fin_eof(msk))
 			sock_set_flag(sk, SOCK_DONE);
-		smp_mb__before_atomic(); /* SHUTDOWN must be visible first */
+		smp_mb(); /* SHUTDOWN must be visible first */
+
+		WRITE_ONCE(msk->ack_seq, msk->ack_seq + 1);
+		WRITE_ONCE(msk->rcv_data_fin, 0);
 
 		switch (sk->sk_state) {
 		case TCP_ESTABLISHED:
@@ -5204,8 +5204,11 @@ static __poll_t mptcp_poll(struct file *file, struct socket *sock,
 		mask |= EPOLLOUT | EPOLLWRNORM;
 	}
 
-	/* This barrier is coupled with smp_wmb() in __mptcp_error_report() */
+	/* pairs with mptcp_check_data_fin() and __mptcp_error_report() */
 	smp_rmb();
+	if (READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN)
+		mask |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
+
 	if (READ_ONCE(sk->sk_err) ||
 	    !skb_queue_empty_lockless(&sk->sk_error_queue))
 		mask |= EPOLLERR;
