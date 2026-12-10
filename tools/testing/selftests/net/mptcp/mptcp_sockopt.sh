@@ -70,6 +70,16 @@ init()
 {
 	mptcp_lib_ns_init ns1 ns2 ns_sbox
 
+	if ! ip netns exec "$ns_sbox" nft -f - <<-EOF
+		add table inet recverr
+		add chain inet recverr in { type filter hook input priority 0; }
+		add rule inet recverr in tcp dport 12345 reject
+	EOF
+	then
+		mptcp_lib_fail_if_expected_feature "nft inet reject rule"
+		export MPTCP_SELFTESTS_NO_RECVERR_NFT=1
+	fi
+
 	local i
 	for i in $(seq 1 4); do
 		ip link add ns1eth$i netns "$ns1" type veth peer name ns2eth$i netns "$ns2"
