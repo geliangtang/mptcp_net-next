@@ -32,6 +32,7 @@ TEST_PROGS := \
 	test_tfo_inq.sh \
 	tlshd_v4map.sh \
 	userspace_pm.sh \
+	xquic_multipath.sh \
 # end of TEST_PROGS
 
 TEST_GEN_PROGS := mptcp_errqueue
