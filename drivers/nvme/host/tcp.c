@@ -6,6 +6,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 #include <linux/module.h>
 #include <linux/init.h>
+#include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/slab.h>
 #include <linux/err.h>
@@ -13,6 +14,7 @@
 #include <linux/crc32.h>
 #include <linux/nvme-tcp.h>
 #include <linux/nvme-keyring.h>
+#include <linux/quic.h>
 #include <linux/rcupdate.h>
 #include <net/sock.h>
 #include <net/tcp.h>
@@ -143,6 +145,8 @@ enum nvme_tcp_recv_state {
 struct nvme_tcp_ctrl;
 struct nvme_tcp_queue {
 	struct socket		*sock;
+	atomic_t		quic_path_rr;
+	u32			quic_max_path_id;
 	struct sk_buff		*quic_rx;
 	void (*quic_data_ready)(struct sock *sk);
 	void (*quic_state_change)(struct sock *sk);
@@ -1193,6 +1197,10 @@ static void nvme_tcp_state_change(struct sock *sk)
 	if (!queue)
 		goto done;
 	if (nvme_is_quic(sk->sk_socket) && sk->sk_state == TCP_CLOSE) {
+		if (test_bit(NVME_TCP_Q_LIVE, &queue->flags))
+			dev_warn(queue->ctrl->ctrl.device,
+				 "queue %d: QUIC connection closed, sk_err=%d\n",
+				 nvme_tcp_queue_id(queue), READ_ONCE(sk->sk_err));
 		nvme_tcp_error_recovery(&queue->ctrl->ctrl);
 		goto done;
 	}
@@ -1268,6 +1276,7 @@ static int nvme_tcp_try_send_data(struct nvme_tcp_request *req)
 		.msg_flags = MSG_DONTWAIT | MSG_SPLICE_PAGES,
 	};
 	int req_data_sent = req->data_sent;
+	u32 path_id;
 	int ret;
 
 	if (sock_flag(queue->sock->sk, SOCK_ZEROCOPY) &&
@@ -1287,12 +1296,14 @@ static int nvme_tcp_try_send_data(struct nvme_tcp_request *req)
 	iter = req->iter;
 	iov_iter_truncate(&iter, len);
 	msg.msg_iter = iter;
-	ret = nvme_tcp_sendmsg(queue->sock, &msg);
+	path_id = nvme_quic_next_path(&queue->quic_path_rr,
+				      queue->quic_max_path_id);
+	ret = nvme_tcp_sendmsg_path(queue->sock, &msg, path_id);
 	if (ret == -ENOBUFS && (msg.msg_flags & MSG_ZEROCOPY)) {
 		nvme_tcp_drain_errqueue(queue);
 		msg.msg_flags &= ~MSG_ZEROCOPY;
 		msg.msg_flags |= MSG_SPLICE_PAGES;
-		ret = nvme_tcp_sendmsg(queue->sock, &msg);
+		ret = nvme_tcp_sendmsg_path(queue->sock, &msg, path_id);
 	}
 	if (ret <= 0)
 		return ret;
@@ -1495,14 +1506,16 @@ static int nvme_tcp_try_recv(struct nvme_tcp_queue *queue)
 	queue->nr_cqe = 0;
 	if (nvme_is_quic(sock)) {
 		struct sk_buff *skb = queue->quic_rx;
-		struct kvec iov = { .iov_base = skb->data,
-				    .iov_len = skb_tailroom(skb) };
 		struct msghdr msg = {};
+		struct kvec iov;
 
 		/* QUIC queues are serviced by io_work. */
 		release_sock(sk);
+		/* Reuse the entire linear buffer even after a full read. */
+		__skb_trim(skb, 0);
+		iov.iov_base = skb->data;
+		iov.iov_len = skb_tailroom(skb);
 		iov_iter_kvec(&msg.msg_iter, ITER_DEST, &iov, 1, iov.iov_len);
-		skb_reset_tail_pointer(skb);
 		consumed = nvme_quic_recvmsg(sock, &msg, MSG_DONTWAIT);
 		lock_sock(sk);
 		if (consumed > 0) {
@@ -2198,13 +2211,72 @@ static void nvme_tcp_exit_queue(struct nvme_tcp_ctrl *ctrl, int qid)
 	mutex_destroy(&queue->pf_cache_lock);
 }
 
+static int nvme_quic_open_paths(struct nvme_tcp_ctrl *ctrl,
+				struct nvme_tcp_queue *queue)
+{
+	char *paths, *cursor, *entry, *local, *remote;
+	u32 path_id = 1;
+	int ret;
+
+	paths = kstrdup(ctrl->ctrl.opts->quic_path_addrs, GFP_KERNEL);
+	if (!paths)
+		return -ENOMEM;
+	cursor = paths;
+	while ((entry = strsep(&cursor, ";")) != NULL) {
+		char *sep = strchr(entry, '@');
+		struct quic_path_info path = {
+			.path_id = path_id,
+			.operation = QUIC_PATH_OPEN,
+		};
+		int retries = 50;
+
+		if (!sep || path_id > NVME_QUIC_MAX_PATH_ID) {
+			ret = -EINVAL;
+			goto out;
+		}
+		*sep = '\0';
+		local = entry;
+		remote = sep + 1;
+		ret = inet_pton_with_scope(ctrl->net, ctrl->addr.ss_family,
+					   local, "0",
+					   (struct sockaddr_storage *)&path.local_addr);
+		if (ret)
+			goto out;
+		ret = inet_pton_with_scope(ctrl->net, ctrl->addr.ss_family,
+					   remote, ctrl->ctrl.opts->trsvcid,
+					   (struct sockaddr_storage *)&path.remote_addr);
+		if (ret)
+			goto out;
+		do {
+			ret = quic_do_setsockopt(queue->sock->sk, QUIC_SOCKOPT_PATH,
+						KERNEL_SOCKPTR(&path),
+						sizeof(path));
+			if (ret != -EAGAIN)
+				break;
+			msleep(100);
+		} while (--retries);
+		if (ret)
+			goto out;
+		path_id++;
+	}
+	queue->quic_max_path_id = path_id - 1;
+	ret = 0;
+out:
+	if (ret)
+		dev_err(ctrl->ctrl.device,
+			"queue %d: failed to open MPQUIC path %u, error %d\n",
+			nvme_tcp_queue_id(queue), path_id, ret);
+	kfree(paths);
+	return ret;
+}
+
 static int nvme_tcp_alloc_queue(struct nvme_ctrl *nctrl, int qid,
 				key_serial_t pskid)
 {
 	struct nvme_tcp_ctrl *ctrl = to_tcp_ctrl(nctrl);
 	struct nvme_tcp_queue *queue = &ctrl->queues[qid];
-	int ret, rcv_pdu_size;
 	struct file *sock_file;
+	int ret, rcv_pdu_size;
 	int proto;
 
 	if (!strcmp(ctrl->ctrl.ops->name, "tcp"))
@@ -2222,6 +2294,8 @@ static int nvme_tcp_alloc_queue(struct nvme_ctrl *nctrl, int qid,
 
 	init_llist_head(&queue->req_list);
 	INIT_LIST_HEAD(&queue->send_list);
+	atomic_set(&queue->quic_path_rr, 0);
+	queue->quic_max_path_id = 0;
 
 	if (qid > 0)
 		queue->cmnd_capsule_len = nctrl->ioccsz * 16;
@@ -2245,6 +2319,41 @@ static int nvme_tcp_alloc_queue(struct nvme_ctrl *nctrl, int qid,
 	sk_net_refcnt_upgrade(queue->sock->sk);
 
 	if (proto == IPPROTO_QUIC) {
+		struct quic_config config = {
+			.keepalive_probe_interval = 10 * USEC_PER_SEC,
+		};
+
+		/* Each queue has its own QUIC connection. NVMe Keep Alive
+		 * commands on the admin queue cannot keep idle I/O queues alive.
+		 */
+		ret = quic_do_setsockopt(queue->sock->sk, QUIC_SOCKOPT_CONFIG,
+					 KERNEL_SOCKPTR(&config), sizeof(config));
+		if (ret)
+			goto err_sock;
+
+		if (qid && (nctrl->opts->mask & NVMF_OPT_QUIC_PATH_ADDRS)) {
+			struct quic_transport_param param = {
+				.initial_max_path_id = 1,
+				.initial_max_path_id_set = 1,
+			};
+			const char *p;
+
+			for (p = nctrl->opts->quic_path_addrs; *p; p++) {
+				if (*p == ';')
+					param.initial_max_path_id++;
+			}
+			if (param.initial_max_path_id > NVME_QUIC_MAX_PATH_ID) {
+				ret = -EINVAL;
+				goto err_sock;
+			}
+
+			ret = quic_do_setsockopt(queue->sock->sk,
+						 QUIC_SOCKOPT_TRANSPORT_PARAM,
+						 KERNEL_SOCKPTR(&param),
+						 sizeof(param));
+			if (ret)
+				goto err_sock;
+		}
 		queue->quic_rx = alloc_skb(NVME_QUIC_RX_SIZE, GFP_KERNEL);
 		if (!queue->quic_rx) {
 			ret = -ENOMEM;
@@ -2466,6 +2575,10 @@ static int nvme_tcp_start_queue(struct nvme_ctrl *nctrl, int idx)
 	if (idx) {
 		nvme_tcp_set_queue_io_cpu(queue);
 		ret = nvmf_connect_io_queue(nctrl, idx);
+		/* Complete Fabrics Connect on path 0 before probing I/O paths. */
+		if (!ret && nvme_is_quic(queue->sock) &&
+		    (nctrl->opts->mask & NVMF_OPT_QUIC_PATH_ADDRS))
+			ret = nvme_quic_open_paths(ctrl, queue);
 	} else
 		ret = nvmf_connect_admin_queue(nctrl);
 
@@ -3606,7 +3719,7 @@ static struct nvmf_transport_ops nvme_quic_transport = {
 			  NVMF_OPT_HOST_TRADDR | NVMF_OPT_CTRL_LOSS_TMO |
 			  NVMF_OPT_HDR_DIGEST | NVMF_OPT_DATA_DIGEST |
 			  NVMF_OPT_NR_WRITE_QUEUES | NVMF_OPT_TOS |
-			  NVMF_OPT_HOST_IFACE,
+			  NVMF_OPT_HOST_IFACE | NVMF_OPT_QUIC_PATH_ADDRS,
 	.create_ctrl	= nvme_tcp_create_ctrl,
 };
 #endif

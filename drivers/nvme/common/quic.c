@@ -71,7 +71,8 @@ struct nvme_quic_cmsg {
 	struct quic_stream_info stream __packed;
 };
 
-int nvme_quic_sendmsg(struct socket *sock, struct msghdr *msg, bool new_stream)
+int nvme_quic_sendmsg(struct socket *sock, struct msghdr *msg, bool new_stream,
+		      u32 path_id)
 {
 	struct nvme_quic_cmsg cmsg = {
 		.hdr = {
@@ -79,7 +80,9 @@ int nvme_quic_sendmsg(struct socket *sock, struct msghdr *msg, bool new_stream)
 			.cmsg_type = QUIC_STREAM_INFO,
 			.cmsg_len = CMSG_LEN(sizeof(cmsg.stream)),
 		},
-		.stream.stream_flags = new_stream ? MSG_QUIC_STREAM_NEW : 0,
+		.stream.stream_flags = (new_stream ? MSG_QUIC_STREAM_NEW : 0) |
+				       (path_id ? MSG_QUIC_STREAM_PATH : 0),
+		.stream.path_id = path_id,
 	};
 	struct msghdr out = {
 		.msg_iter = msg->msg_iter,
@@ -90,6 +93,15 @@ int nvme_quic_sendmsg(struct socket *sock, struct msghdr *msg, bool new_stream)
 	int ret;
 
 	ret = sock_sendmsg(sock, &out);
+	/* An additional path may still be validating or no longer available.
+	 * Retry once on the initial path only if no data was accepted.
+	 */
+	if (path_id && (ret == -EAGAIN || ret == -EINVAL) &&
+	    msg_data_left(&out) == msg_data_left(msg)) {
+		out.msg_iter = msg->msg_iter;
+		cmsg.stream.path_id = 0;
+		ret = sock_sendmsg(sock, &out);
+	}
 	msg->msg_iter = out.msg_iter;
 	/* A stream flow-control update will invoke sk_write_space. */
 	return ret == -ENOSPC ? -EAGAIN : ret;
@@ -103,7 +115,7 @@ int nvme_quic_send_ic(struct socket *sock, struct kvec *iov, bool new_stream)
 
 	iov_iter_kvec(&msg.msg_iter, ITER_SOURCE, iov, 1, iov->iov_len);
 	while (msg_data_left(&msg)) {
-		ret = nvme_quic_sendmsg(sock, &msg, new_stream);
+		ret = nvme_quic_sendmsg(sock, &msg, new_stream, 0);
 		if (ret <= 0)
 			return ret ?: -EPIPE;
 		new_stream = false;

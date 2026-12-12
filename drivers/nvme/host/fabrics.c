@@ -689,6 +689,7 @@ static const match_table_t opt_tokens = {
 	{ NVMF_OPT_HOSTNQN,		"hostnqn=%s"		},
 	{ NVMF_OPT_HOST_TRADDR,		"host_traddr=%s"	},
 	{ NVMF_OPT_HOST_IFACE,		"host_iface=%s"		},
+	{ NVMF_OPT_QUIC_PATH_ADDRS,	"quic_path_addrs=%s"	},
 	{ NVMF_OPT_HOST_ID,		"hostid=%s"		},
 	{ NVMF_OPT_DUP_CONNECT,		"duplicate_connect"	},
 	{ NVMF_OPT_DISABLE_SQFLOW,	"disable_sqflow"	},
@@ -927,6 +928,15 @@ static int nvmf_parse_options(struct nvmf_ctrl_options *opts,
 			}
 			kfree(opts->host_iface);
 			opts->host_iface = p;
+			break;
+		case NVMF_OPT_QUIC_PATH_ADDRS:
+			p = match_strdup(args);
+			if (!p) {
+				ret = -ENOMEM;
+				goto out;
+			}
+			kfree(opts->quic_path_addrs);
+			opts->quic_path_addrs = p;
 			break;
 		case NVMF_OPT_HOST_ID:
 			p = match_strdup(args);
@@ -1316,6 +1326,7 @@ void nvmf_free_options(struct nvmf_ctrl_options *opts)
 	kfree(opts->subsysnqn);
 	kfree(opts->host_traddr);
 	kfree(opts->host_iface);
+	kfree(opts->quic_path_addrs);
 	kfree_sensitive(opts->dhchap_secret);
 	kfree_sensitive(opts->dhchap_ctrl_secret);
 	kfree(opts);

@@ -5,6 +5,8 @@
 source "$(dirname "$0")/../lib.sh"
 set -e
 
+mode=${1:-quic}
+
 skip()
 {
 	echo "SKIP: $*"
@@ -12,6 +14,8 @@ skip()
 }
 
 [[ $EUID == 0 ]] || skip "root required"
+[[ $mode == quic || $mode == mpquic ]] ||
+	skip "usage: $0 [quic|mpquic]"
 script_dir=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 helper="$script_dir/quic_test"
 [[ -x $helper ]] || helper="$net_dir/quic_test"
@@ -33,11 +37,17 @@ port=
 ctrl=
 loop_dev=
 
+disconnect_ctrl()
+{
+	echo 1 > "$ctrl/delete_controller"
+	ctrl=
+}
+
 cleanup()
 {
 	set +e
 	if [[ -n $ctrl && -e $ctrl/delete_controller ]]; then
-		echo 1 > "$ctrl/delete_controller"
+		disconnect_ctrl
 	fi
 	if [[ -n $port ]]; then
 		rm -f "$port/subsystems/$nqn"
@@ -57,11 +67,15 @@ cleanup()
 trap cleanup EXIT
 setup_ns host target
 
-ip -n "$host" link add h0 type veth peer name t0 netns "$target"
-ip -n "$host" addr add 192.0.2.1/30 dev h0
-ip -n "$target" addr add 192.0.2.2/30 dev t0
-ip -n "$host" link set h0 up
-ip -n "$target" link set t0 up
+for i in 1 2 3 4; do
+	ip -n "$host" link add "h$i" type veth peer name "t$i" netns "$target"
+	ip -n "$host" addr add "10.1.$i.1/30" dev "h$i"
+	ip -n "$target" addr add "10.1.$i.2/30" dev "t$i"
+	ip -n "$host" link set "h$i" up
+	ip -n "$target" link set "t$i" up
+	ip netns exec "$host" tc qdisc replace dev "h$i" root netem rate 1000mbit
+	ip netns exec "$target" tc qdisc replace dev "t$i" root netem rate 1000mbit
+done
 
 # Each agent sees only the handshake requests in its test namespace.
 handshake_requests=16
@@ -78,7 +92,7 @@ done
 mkdir "$subsys"
 echo 1 > "$subsys/attr_allow_any_host"
 mkdir "$subsys/namespaces/1"
-truncate -s 8M "$tmp/backing"
+truncate -s 256M "$tmp/backing"
 loop_dev=$(losetup --find --show "$tmp/backing") ||
 	skip "could not create loop-backed namespace"
 echo "$loop_dev" > "$subsys/namespaces/1/device_path"
@@ -95,7 +109,7 @@ done
 [[ -n $port ]]
 echo quic > "$port/addr_trtype" || skip "QUIC target support unavailable"
 echo ipv4 > "$port/addr_adrfam"
-echo 192.0.2.2 > "$port/addr_traddr"
+echo 0.0.0.0 > "$port/addr_traddr"
 echo 4420 > "$port/addr_trsvcid"
 ip netns exec "$target" sh -c '
 	if [ ! -d /sys/kernel/config/nvmet ]; then
@@ -105,11 +119,19 @@ ip netns exec "$target" sh -c '
 	ln -s "$2" "$1/subsystems/$3"
 ' sh "$port" "$subsys" "$nqn"
 
-echo "nvme discover -t quic -a 192.0.2.2 -s 4420"
-ip netns exec "$host" nvme discover -t quic -a 192.0.2.2 -s 4420
+echo "nvme discover -t quic -a 10.1.1.2 -s 4420"
+ip netns exec "$host" nvme discover -t quic -a 10.1.1.2 -s 4420
 
-opts="transport=quic,traddr=192.0.2.2,trsvcid=4420,nqn=$nqn,nr_io_queues=1"
-ip netns exec "$host" sh -c 'printf "%s" "$1" > /dev/nvme-fabrics' sh "$opts"
+connect_args=(--transport quic --traddr 10.1.1.2 --trsvcid 4420
+	--nqn "$nqn" --nr-io-queues 4)
+if [[ $mode == mpquic ]]; then
+	# A device binding applies to every path. Use the four connected routes.
+	connect_args+=(--quic-path-addrs \
+		"10.1.2.1@10.1.2.2;10.1.3.1@10.1.3.2;10.1.4.1@10.1.4.2")
+else
+	connect_args+=(--host-iface h1)
+fi
+ip netns exec "$host" nvme connect "${connect_args[@]}"
 find_ctrl()
 {
 	local c
@@ -123,6 +145,20 @@ find_ctrl()
 }
 ctrl=$(slowwait 5 find_ctrl)
 [[ $(<"$ctrl/transport") == quic ]]
+
+check_controller()
+{
+	local state reconnects
+
+	# A successful reconnect can hide a transport failure from fio.
+	read -r state < "$ctrl/state"
+	read -r reconnects < "$ctrl/diag/reconnect_count"
+	if [[ $state != live || $reconnects != 0 ]]; then
+		echo "${ctrl##*/} after $1: state=$state reconnects=$reconnects" >&2
+		return 1
+	fi
+}
+
 find_disk()
 {
 	local d
@@ -140,19 +176,89 @@ dd if=/dev/urandom of="$tmp/pattern" bs=128K count=4 status=none
 dd if="$tmp/pattern" of="$disk" bs=128K oflag=direct conv=fsync status=none
 dd if="$disk" of="$tmp/readback" bs=128K count=4 iflag=direct status=none
 cmp "$tmp/pattern" "$tmp/readback"
+check_controller verify
 
 echo "fio randread $disk"
-fio --name=global --direct=1 --norandommap --randrepeat=0 \
-	--ioengine=libaio --thread=1 --blocksize=128k --runtime=10 \
-	--time_based --rw=randread --numjobs=4 --iodepth=256 \
-	--group_reporting --size=100% --name=libaio_4_256_128k_randread \
-	--filename="$disk"
+target_mbps=1000
+[[ $mode == mpquic ]] && target_mbps=4000
+run_fio()
+{
+	local rw=$1
+	local output=$2
+	local result="$tmp/$output.log"
+
+	ip -n "$host" -j -s link show > "$tmp/before.json"
+	if ! fio --name="$output" --direct=1 --norandommap --randrepeat=0 \
+		--ioengine=libaio --thread=1 --blocksize=128k --runtime=10 \
+		--time_based --rw="$rw" --numjobs=4 --iodepth=256 \
+		--group_reporting --size=100% --filename="$disk" \
+		--output-format=normal,json --output="$result"; then
+		[[ ! -f $result ]] || cat "$result"
+		echo "fio $rw failed" >&2
+		return 1
+	fi
+	ip -n "$host" -j -s link show > "$tmp/after.json"
+	python3 - "$result" "$target_mbps" "$tmp" "$rw" <<'PY'
+import json
+import re
+import sys
+
+# Display fio's normal report and use the same run's JSON for the Mbps summary.
+with open(sys.argv[1], encoding="utf-8") as result_file:
+	report = result_file.read()
+start = re.search(r"^\{", report, re.MULTILINE)
+if not start:
+	print(report)
+	sys.exit("fio JSON report missing")
+result, end = json.JSONDecoder().raw_decode(report, start.start())
+print((report[:start.start()] + report[end:]).strip())
+jobs = result["jobs"]
+
+direction = "rx" if sys.argv[4] == "randread" else "tx"
+
+def link_bytes(snapshot):
+	with open(f"{sys.argv[3]}/{snapshot}.json", encoding="utf-8") as f:
+		return {dev["ifname"]: dev["stats64"][direction]["bytes"]
+		        for dev in json.load(f) if dev["ifname"].startswith("h")}
+
+before = link_bytes("before")
+after = link_bytes("after")
+links = [f"h{i}" for i in range(1, 5)]
+traffic = {dev: after[dev] - before[dev] for dev in links}
+runtime = max(job.get("read", {}).get("runtime", 0) +
+	      job.get("write", {}).get("runtime", 0) for job in jobs) / 1000
+print(f"host {direction} during fio (MiB/s): " +
+      " ".join(f"{dev}={count / 2**20 / runtime:.2f}"
+	       for dev, count in traffic.items()))
+
+bw_bytes = sum(job.get("read", {}).get("bw_bytes", 0) +
+	       job.get("write", {}).get("bw_bytes", 0) for job in jobs)
+target_mib = int(sys.argv[2]) * 1e6 / 8 / 2**20
+print(f"fio aggregate: {bw_bytes / 2**20:.1f} MiB/s "
+      f"(target {target_mib:.1f} MiB/s)")
+# Temporarily report bandwidth without enforcing the minimum.
+# minimum = int(sys.argv[2]) * 0.7
+# if rate < minimum:
+#	print(f"fio bandwidth below {minimum:.0f} Mbps", file=sys.stderr)
+#	sys.exit(1)
+# Ignore incidental control packets when checking which links carried I/O.
+active = [dev for dev, count in traffic.items() if count >= 2**20]
+expected = links if int(sys.argv[2]) == 4000 else ["h1"]
+if active != expected:
+	sys.exit(f"unexpected fio links: {active}, expected {expected}")
+PY
+	check_controller "fio $rw"
+}
+run_fio randread libaio_4_256_128k_randread
 
 echo "fio randwrite $disk"
-fio --name=global --direct=1 --norandommap --randrepeat=0 \
-	--ioengine=libaio --thread=1 --blocksize=128k --runtime=10 \
-	--time_based --rw=randwrite --numjobs=4 --iodepth=256 \
-	--group_reporting --size=100% --name=libaio_4_256_128k_randwrite \
-	--filename="$disk"
+run_fio randwrite libaio_4_256_128k_randwrite
 nvme flush "$disk"
-echo "PASS: NVMe over QUIC connect, verify, and fio read/write"
+# Closing the last writer can trigger a partition rescan by udev.
+# Keep the controller live until pending device events have completed.
+if command -v udevadm >/dev/null 2>&1; then
+	udevadm settle --timeout=10
+fi
+check_controller flush
+disconnect_ctrl
+echo "PASS: NVMe over $mode connect, verify, and fio read/write"

@@ -171,6 +171,8 @@ enum nvmet_tcp_queue_state {
 
 struct nvmet_tcp_queue {
 	struct socket		*sock;
+	atomic_t		quic_path_rr;
+	u32			quic_max_path_id;
 	struct nvmet_tcp_port	*port;
 	struct nvmet_port	*nport;
 	struct work_struct	io_work;
@@ -466,6 +468,9 @@ static void nvmet_tcp_socket_error(struct nvmet_tcp_queue *queue, int status)
 	 *
 	 * That is why queue->rcv_state needs to be updated before we return.
 	 */
+	if (queue->state != NVMET_TCP_Q_DISCONNECTING)
+		pr_err("queue %d: socket error %d in state %d, receive state %d\n",
+		       queue->idx, status, queue->state, queue->rcv_state);
 	queue->rcv_state = NVMET_TCP_RECV_ERR;
 	if (status == -EPIPE || status == -ECONNRESET || !queue->nvme_sq.ctrl)
 		kernel_sock_shutdown(queue->sock, SHUT_RDWR);
@@ -754,7 +759,9 @@ static int nvmet_try_send_data(struct nvmet_tcp_cmd *cmd, bool last_in_batch)
 
 		iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, bvecs,
 			      nr_bvecs, total_len);
-		ret = nvme_tcp_sendmsg(queue->sock, &msg);
+		ret = nvme_tcp_sendmsg_path(queue->sock, &msg,
+				nvme_quic_next_path(&queue->quic_path_rr,
+						    queue->quic_max_path_id));
 		if (ret <= 0)
 			return ret;
 
@@ -1016,6 +1023,8 @@ static int nvmet_tcp_handle_icreq(struct nvmet_tcp_queue *queue)
 	else
 		ret = kernel_sendmsg(queue->sock, &msg, &iov, 1, iov.iov_len);
 	if (ret < 0) {
+		pr_err("queue %d: failed to send icresp, error %d\n",
+		       queue->idx, ret);
 		spin_lock_bh(&queue->state_lock);
 		if (queue->state == NVMET_TCP_Q_DISCONNECTING) {
 			spin_unlock_bh(&queue->state_lock);
@@ -2129,7 +2138,9 @@ static void nvmet_tcp_alloc_queue(struct nvmet_tcp_port *port,
 	}
 
 	if (nvme_is_quic(newsock)) {
+		struct quic_transport_param param = { .remote = 1 };
 		struct sock *sk = newsock->sk;
+		u32 param_len = sizeof(param);
 
 		/* Restore the data callback before the server handshake. */
 		write_lock_bh(&sk->sk_callback_lock);
@@ -2140,6 +2151,15 @@ static void nvmet_tcp_alloc_queue(struct nvmet_tcp_port *port,
 					  NVME_QUIC_HANDSHAKE_TIMEOUT);
 		if (ret)
 			goto out_sock;
+		ret = quic_do_getsockopt(newsock->sk,
+					 QUIC_SOCKOPT_TRANSPORT_PARAM,
+					 KERNEL_SOCKPTR(&param),
+					 KERNEL_SOCKPTR(&param_len));
+		if (ret)
+			goto out_sock;
+		queue->quic_max_path_id = min_t(u32, param.initial_max_path_id,
+						NVME_QUIC_MAX_PATH_ID);
+		atomic_set(&queue->quic_path_rr, 0);
 	}
 
 	queue->idx = ida_alloc(&nvmet_tcp_queue_ida, GFP_KERNEL);
@@ -2315,10 +2335,19 @@ static int nvmet_tcp_add_port(struct nvmet_port *nport)
 
 	if (proto == IPPROTO_QUIC) {
 		static const char alpn[] = "nvme-quic";
+		struct quic_transport_param param = {
+			.initial_max_path_id = NVME_QUIC_MAX_PATH_ID,
+			.initial_max_path_id_set = 1,
+		};
 
 		ret = quic_do_setsockopt(port->sock->sk, QUIC_SOCKOPT_ALPN,
 					 KERNEL_SOCKPTR((void *)alpn),
 					 sizeof(alpn) - 1);
+		if (ret)
+			goto err_sock;
+		ret = quic_do_setsockopt(port->sock->sk,
+					 QUIC_SOCKOPT_TRANSPORT_PARAM,
+					 KERNEL_SOCKPTR(&param), sizeof(param));
 		if (ret)
 			goto err_sock;
 	}
