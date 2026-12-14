@@ -716,3 +716,12 @@ int quic_mp_get_path(struct sock *sk, u32 len, sockptr_t optval,
 		return -EFAULT;
 	return 0;
 }
+
+EXPORT_SYMBOL_GPL(quic_mp_init_conn_ids);
+EXPORT_SYMBOL_GPL(quic_mp_path);
+EXPORT_SYMBOL_GPL(quic_mp_prepare_path);
+EXPORT_SYMBOL_GPL(quic_mp_recv_path);
+EXPORT_SYMBOL_GPL(quic_mp_recv_response);
+EXPORT_SYMBOL_GPL(quic_mp_retransmit_probe);
+EXPORT_SYMBOL_GPL(quic_mp_update_addrs);
+EXPORT_SYMBOL_GPL(quic_mp_ampl_blocked);

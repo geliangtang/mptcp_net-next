@@ -683,3 +683,5 @@ void quic_path_init(struct quic_path_group *paths)
 {
 	seqcount_init(&paths->path_seq);
 }
+
+EXPORT_SYMBOL_GPL(quic_path_set_param);

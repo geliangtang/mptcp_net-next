@@ -3211,3 +3211,5 @@ void quic_packet_free(struct sock *sk)
 	__skb_queue_purge(&packet->deferred_list);
 	__skb_queue_purge(&packet->backlog_list);
 }
+
+EXPORT_SYMBOL_GPL(quic_packet_rcv_err_pmtu);

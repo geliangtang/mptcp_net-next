@@ -34,6 +34,8 @@ long sysctl_quic_mem[3];
 int sysctl_quic_rmem[3];
 int sysctl_quic_wmem[3];
 
+EXPORT_SYMBOL_GPL(sysctl_quic_wmem);
+
 #ifndef LINUX_KERNEL_NO_449f68f8fffa
 static int quic_inet_connect(struct socket *sock, struct sockaddr_unsized *addr,
 			     int addr_len, int flags)

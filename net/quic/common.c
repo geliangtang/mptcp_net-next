@@ -580,3 +580,8 @@ int quic_data_from_string(struct quic_data *to, u8 *from, u32 len)
 	}
 	return 0;
 }
+
+EXPORT_SYMBOL_GPL(quic_get_var);
+EXPORT_SYMBOL_GPL(quic_put_data);
+EXPORT_SYMBOL_GPL(quic_put_param);
+EXPORT_SYMBOL_GPL(quic_put_var);

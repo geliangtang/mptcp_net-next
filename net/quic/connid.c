@@ -411,3 +411,10 @@ void quic_conn_id_set_param(struct quic_conn_id_set *id_set,
 {
 	id_set->max_count = p->active_connection_id_limit;
 }
+
+EXPORT_SYMBOL_GPL(quic_conn_id_add);
+EXPORT_SYMBOL_GPL(quic_conn_id_find);
+EXPORT_SYMBOL_GPL(quic_conn_id_retire);
+EXPORT_SYMBOL_GPL(quic_conn_id_set_free);
+
+EXPORT_SYMBOL_GPL(quic_conn_id_token_exists);

@@ -625,6 +625,7 @@ u32 quic_encap_len(union quic_addr *a)
 				  sizeof(struct ipv6hdr)) +
 	       sizeof(struct udphdr);
 }
+EXPORT_SYMBOL_GPL(quic_encap_len);
 
 bool quic_is_any_addr(union quic_addr *a)
 {

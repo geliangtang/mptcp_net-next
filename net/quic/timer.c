@@ -277,3 +277,6 @@ void quic_timer_free(struct sock *sk)
 	quic_timer_stop(sk, QUIC_TIMER_PMTU);
 	quic_timer_stop(sk, QUIC_TIMER_PACE);
 }
+
+EXPORT_SYMBOL_GPL(quic_timer_sack_handler);
+EXPORT_SYMBOL_GPL(quic_timer_stop);

@@ -3754,3 +3754,9 @@ int quic_frame_parse_transport_params_ext(struct sock *sk,
 	}
 	return 0;
 }
+
+EXPORT_SYMBOL_GPL(quic_frame_ack);
+EXPORT_SYMBOL_GPL(quic_frame_ack_eliciting);
+EXPORT_SYMBOL_GPL(quic_frame_create);
+EXPORT_SYMBOL_GPL(quic_frame_parse_transport_params_ext);
+EXPORT_SYMBOL_GPL(quic_frame_process);

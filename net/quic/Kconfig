@@ -38,6 +38,7 @@ menuconfig IP_QUIC
 
 if IP_QUIC
 config IP_QUIC_TEST
+	tristate "QUIC Test Module"
 	depends on NET_HANDSHAKE || KUNIT
 	def_tristate m
 endif

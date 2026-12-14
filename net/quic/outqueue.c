@@ -1910,3 +1910,13 @@ void quic_outq_free(struct sock *sk)
 	kfree(outq->close_phrase);
 	outq->close_phrase = NULL;
 }
+
+EXPORT_SYMBOL_GPL(quic_outq_get_loss_time);
+EXPORT_SYMBOL_GPL(quic_outq_get_pto_time);
+EXPORT_SYMBOL_GPL(quic_outq_packet_sent_tail);
+EXPORT_SYMBOL_GPL(quic_outq_retransmit_mark);
+EXPORT_SYMBOL_GPL(quic_outq_send_acks);
+EXPORT_SYMBOL_GPL(quic_outq_sync_window);
+EXPORT_SYMBOL_GPL(quic_outq_transmit_new_conn_id);
+EXPORT_SYMBOL_GPL(quic_outq_transmitted_sack);
+EXPORT_SYMBOL_GPL(quic_outq_window);

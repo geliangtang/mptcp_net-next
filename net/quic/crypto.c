@@ -1351,3 +1351,5 @@ out:
 	return err;
 }
 EXPORT_SYMBOL_GPL(quic_crypto_derive_secret);
+EXPORT_SYMBOL_GPL(quic_crypto_set_cipher);
+EXPORT_SYMBOL_GPL(quic_crypto_set_token_secret);
