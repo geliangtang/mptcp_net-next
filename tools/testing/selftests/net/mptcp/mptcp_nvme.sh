@@ -18,6 +18,9 @@ ns1=""
 ns2=""
 temp_file=""
 loop_dev=""
+quic_helper=""
+quic_pid_ns1=""
+quic_pid_ns2=""
 
 export adrfam trtype path nqn ns port trsvcid
 export loop_dev temp_file
@@ -33,11 +36,14 @@ Usage:
 	$(basename "$0") [adrfam] [trtype] [path] [iopolicy] [loss] [tls]
 
 	adrfam   Address family (ipv4|ipv6|v4map) - default: ipv4
-	trtype   Transport type (tcp|mptcp) - default: mptcp
-	path     Number of multipath (1-4) - default: 1
+	trtype   Transport type (tcp|mptcp|quic|mpquic) - default: mptcp
+	path     Number of NVMe multipath controllers (1-4) - default: 1
 	iopolicy I/O policy (numa|round-robin|queue-depth) - default: numa
 	loss     Enable packet loss (0|1) - default: 0
 	tls      Enable TLS (any non-empty value) - default: ""
+
+	quic and mpquic do not take the tls option.
+	Set NVME_IO_QUEUES to override the default I/O queue count.
 
 EOF
 exit ${KSFT_FAIL}
@@ -45,13 +51,24 @@ exit ${KSFT_FAIL}
 
 validate_params()
 {
+	if [[ -n ${NVME_IO_QUEUES:-} &&
+	      ! $NVME_IO_QUEUES =~ ^[1-9][0-9]*$ ]]; then
+		echo "Invalid NVME_IO_QUEUES value ${NVME_IO_QUEUES}"
+		usage
+	fi
+
 	if [[ ! "${adrfam}" =~ ^(ipv4|ipv6|v4map)$ ]]; then
 		echo "Invalid adrfam ${adrfam}. Must be ipv4, ipv6 or v4map"
 		usage
 	fi
 
-	if [[ ! "${trtype}" =~ ^(tcp|mptcp)$ ]]; then
-		echo "Invalid trtype ${trtype}. Must be tcp or mptcp"
+	if [[ ! "${trtype}" =~ ^(tcp|mptcp|quic|mpquic)$ ]]; then
+		echo "Invalid trtype ${trtype}. Must be tcp, mptcp, quic or mpquic"
+		usage
+	fi
+
+	if [[ "${trtype}" =~ ^(quic|mpquic)$ ]] && [ -n "${tls}" ]; then
+		echo "quic/mpquic does not take the tls option"
 		usage
 	fi
 
@@ -98,6 +115,14 @@ ns2_cleanup()
 	nvme disconnect -n "${nqn}" || true
 
 	sleep 1
+}
+
+# This function is invoked indirectly
+#shellcheck disable=SC2317,SC2329
+disconnect_ctrl()
+{
+	echo 1 > "$ctrl/delete_controller"
+	ctrl=
 }
 
 check_error()
@@ -169,6 +194,14 @@ cleanup()
 		done
 	fi
 
+	if [ -n "$quic_pid_ns1" ]; then
+		kill "$quic_pid_ns1" 2>/dev/null
+		wait "$quic_pid_ns1" 2>/dev/null
+
+		kill "$quic_pid_ns2" 2>/dev/null
+		wait "$quic_pid_ns2" 2>/dev/null
+	fi
+
 	unset -v trtype path nqn ns port trsvcid
 	unset -v loop_dev temp_file
 	unset -v iopolicy loss
@@ -177,11 +210,18 @@ cleanup()
 	#cat /proc/lockdep_stats
 }
 
+quic_agent_ready()
+{
+	awk -v pid="$1" '$2 == 16 && $3 == pid && $4 != "00000000" { found=1 }
+			 END { exit !found }' "/proc/$1/net/netlink"
+}
+
 # $tc_args needs word splitting to pass multiple arguments to netem
 # shellcheck disable=SC2086
 init()
 {
 	local tc_args="rate 1000mbit"
+	local backlog
 
 	if [ "${loss}" -eq 1 ]; then
 		tc_args+=" delay 5ms loss 0.5%"
@@ -246,20 +286,39 @@ init()
 	mptcp_lib_pm_nl_set_limits "${ns2}" 8 8
 
 	if [ "${adrfam}" = "ipv6" ]; then
-		mptcp_lib_pm_nl_add_endpoint "$ns2" dead:beef:1::2 flags subflow
-		mptcp_lib_pm_nl_add_endpoint "$ns2" dead:beef:2::2 flags subflow
-		mptcp_lib_pm_nl_add_endpoint "$ns2" dead:beef:3::2 flags subflow
-		mptcp_lib_pm_nl_add_endpoint "$ns2" dead:beef:4::2 flags subflow
+		mptcp_lib_pm_nl_add_endpoint "$ns2" dead:beef:1::2 dev ns2eth1 flags subflow
+		mptcp_lib_pm_nl_add_endpoint "$ns2" dead:beef:2::2 dev ns2eth2 flags subflow
+		mptcp_lib_pm_nl_add_endpoint "$ns2" dead:beef:3::2 dev ns2eth3 flags subflow
+		mptcp_lib_pm_nl_add_endpoint "$ns2" dead:beef:4::2 dev ns2eth4 flags subflow
 	elif [ "${adrfam}" = "v4map" ]; then
-		mptcp_lib_pm_nl_add_endpoint "$ns2" "::ffff:10.1.1.2" flags subflow
-		mptcp_lib_pm_nl_add_endpoint "$ns2" "::ffff:10.1.2.2" flags subflow
-		mptcp_lib_pm_nl_add_endpoint "$ns2" "::ffff:10.1.3.2" flags subflow
-		mptcp_lib_pm_nl_add_endpoint "$ns2" "::ffff:10.1.4.2" flags subflow
+		mptcp_lib_pm_nl_add_endpoint "$ns2" "::ffff:10.1.1.2" dev ns2eth1 flags subflow
+		mptcp_lib_pm_nl_add_endpoint "$ns2" "::ffff:10.1.2.2" dev ns2eth2 flags subflow
+		mptcp_lib_pm_nl_add_endpoint "$ns2" "::ffff:10.1.3.2" dev ns2eth3 flags subflow
+		mptcp_lib_pm_nl_add_endpoint "$ns2" "::ffff:10.1.4.2" dev ns2eth4 flags subflow
 	else
-		mptcp_lib_pm_nl_add_endpoint "$ns2" 10.1.1.2 flags subflow
-		mptcp_lib_pm_nl_add_endpoint "$ns2" 10.1.2.2 flags subflow
-		mptcp_lib_pm_nl_add_endpoint "$ns2" 10.1.3.2 flags subflow
-		mptcp_lib_pm_nl_add_endpoint "$ns2" 10.1.4.2 flags subflow
+		mptcp_lib_pm_nl_add_endpoint "$ns2" 10.1.1.2 dev ns2eth1 flags subflow
+		mptcp_lib_pm_nl_add_endpoint "$ns2" 10.1.2.2 dev ns2eth2 flags subflow
+		mptcp_lib_pm_nl_add_endpoint "$ns2" 10.1.3.2 dev ns2eth3 flags subflow
+		mptcp_lib_pm_nl_add_endpoint "$ns2" 10.1.4.2 dev ns2eth4 flags subflow
+	fi
+
+	if [[ "${trtype}" =~ ^(quic|mpquic)$ ]]; then
+		# Allow one handshake per I/O queue in addition to discovery
+		# and admin connections. NVMe defaults to one queue per CPU.
+		backlog=$((16 + path * $(getconf _NPROCESSORS_ONLN)))
+		ip netns exec "$ns1" "$quic_helper" tlshd "$backlog" nvme-quic &
+		quic_pid_ns1=$!
+		ip netns exec "$ns2" "$quic_helper" tlshd "$backlog" nvme-quic &
+		quic_pid_ns2=$!
+
+		for pid in "$quic_pid_ns1" "$quic_pid_ns2"; do
+			for i in $(seq 1 50); do
+				quic_agent_ready "$pid" && break
+				sleep 0.1
+			done
+			quic_agent_ready "$pid" ||
+				echo "quic handshake agent $pid not ready" >&2
+		done
 	fi
 
 	#ip -n "${ns1}" mptcp monitor &
@@ -290,6 +349,10 @@ init()
 #shellcheck disable=SC2317,SC2329
 run_target()
 {
+	local ttype="${trtype}"
+
+	[[ "${trtype}" =~ ^(quic|mpquic)$ ]] && ttype="quic"
+
 	cd /sys/kernel/config/nvmet/subsystems || exit
 	mkdir -p "${nqn}"
 	cd "${nqn}" || exit
@@ -305,7 +368,7 @@ run_target()
 		cd /sys/kernel/config/nvmet/ports || exit
 		mkdir -p "${portdir}"
 		cd "${portdir}" || exit 1
-		echo "${trtype}" > addr_trtype
+		echo "${ttype}" > addr_trtype
 		if [ "${adrfam}" = "v4map" ]; then
 			# adrfam is 'ipv6' for v4map: the kernel sets up an
 			# IPv6 socket that accepts v4-mapped connections.
@@ -403,6 +466,76 @@ set_io_policy()
 	return 0
 }
 
+run_fio()
+{
+	local rw=$1
+	local output=$2
+	local filename=$3
+	local target_mbps=1000
+	local tmpdir
+	local result
+	local ret=0
+
+	if [ "${trtype}" = "mptcp" ] || [ "${trtype}" = "mpquic" ]; then
+		target_mbps=4000
+	fi
+	tmpdir=$(mktemp -d)
+	result="$tmpdir/$output.log"
+
+	ip -j -s link show > "$tmpdir/before.json"
+	if ! fio --name="$output" --direct=1 --norandommap --randrepeat=0 \
+		 --ioengine=libaio --thread=1 --blocksize=128k --runtime=10 \
+		 --time_based --rw="$rw" --numjobs=4 --iodepth=256 \
+		 --group_reporting --size=100% --filename="$filename" \
+		 --output-format=normal,json --output="$result"; then
+		[ ! -f "$result" ] || cat "$result"
+		echo "fio $rw failed"
+		rm -rf "$tmpdir"
+		return 1
+	fi
+	ip -j -s link show > "$tmpdir/after.json"
+	python3 - "$result" "$target_mbps" "$tmpdir" "$rw" <<'PY' || ret=1
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as result_file:
+	report = result_file.read()
+start = re.search(r"^\{", report, re.MULTILINE)
+if not start:
+	print(report)
+	sys.exit("fio JSON report missing")
+result, end = json.JSONDecoder().raw_decode(report, start.start())
+print((report[:start.start()] + report[end:]).strip())
+jobs = result["jobs"]
+
+direction = "rx" if sys.argv[4] == "randread" else "tx"
+
+def link_bytes(snapshot):
+	with open(f"{sys.argv[3]}/{snapshot}.json", encoding="utf-8") as f:
+		return {dev["ifname"]: dev["stats64"][direction]["bytes"]
+		        for dev in json.load(f)
+		        if dev["ifname"].startswith("ns2eth")}
+
+before = link_bytes("before")
+after = link_bytes("after")
+links = [f"ns2eth{i}" for i in range(1, 5)]
+traffic = {dev: after[dev] - before[dev] for dev in links}
+runtime = max(job.get("read", {}).get("runtime", 0) +
+	      job.get("write", {}).get("runtime", 0) for job in jobs) / 1000
+print(f"host {direction} during fio (MiB/s): " +
+      " ".join(f"{dev}={count / 2**20 / runtime:.2f}"
+	       for dev, count in traffic.items()))
+bw_bytes = sum(job.get("read", {}).get("bw_bytes", 0) +
+	       job.get("write", {}).get("bw_bytes", 0) for job in jobs)
+target_mib = int(sys.argv[2]) * 1e6 / 8 / 2**20
+print(f"fio aggregate: {bw_bytes / 2**20:.1f} MiB/s "
+      f"(target {target_mib:.1f} MiB/s)")
+PY
+	rm -rf "$tmpdir"
+	return "$ret"
+}
+
 # This function is invoked indirectly
 #shellcheck disable=SC2317,SC2329
 run_host()
@@ -418,16 +551,33 @@ run_host()
 	local devname
 	local bind_iface=ns2eth1
 	local extra=(--tos="0x10" --host-iface="${bind_iface}")
+	local ttype="${trtype}"
+	local ctrl queues
+	local addrs
+	local i
+	local j
+
+	if [[ "${trtype}" =~ ^(quic|mpquic)$ ]]; then
+		ttype="quic"
+		extra=()
+		if [ "${trtype}" = "quic" ]; then
+			extra+=(--host-iface="${bind_iface}")
+		fi
+	fi
 
 	if [ -n "$tls" ]; then
 		extra+=(--tls)
 	fi
 
 	echo "nvme discover -a ${traddr} ${extra[*]}"
-	if ! nvme discover -t "${trtype}" -a "${traddr}" \
+	if ! nvme discover -t "${ttype}" -a "${traddr}" \
 			   -s "${trsvcid}" "${extra[@]}"; then
 		echo "Failed to discover ${traddr}"
 		return 1
+	fi
+
+	if [ -n "${NVME_IO_QUEUES:-}" ]; then
+		extra+=(--nr-io-queues "$NVME_IO_QUEUES")
 	fi
 
 	for i in $(seq 1 "${path}"); do
@@ -438,21 +588,41 @@ run_host()
 		else
 			traddr=10.1.${i}.1
 		fi
+		if [ "${trtype}" = "mpquic" ]; then
+			addrs=""
+			for j in $(seq 1 4); do
+				[ "$j" -eq "$i" ] && continue
+				[ -n "${addrs}" ] && addrs+=";"
+				if [ "${adrfam}" = "ipv6" ]; then
+					addrs+="dead:beef:${j}::2@dead:beef:${j}::1"
+				elif [ "${adrfam}" = "v4map" ]; then
+					addrs+="::ffff:10.1.${j}.2@::ffff:10.1.${j}.1"
+				else
+					addrs+="10.1.${j}.2@10.1.${j}.1"
+				fi
+			done
+			extra+=(--quic-path-addrs "${addrs}")
+		fi
 		echo "Connecting to ${traddr}:${trsvcid} ${extra[*]}"
-		if ! nvme connect -t "${trtype}" -a "${traddr}" \
+		if ! nvme connect -t "${ttype}" -a "${traddr}" \
 				  -s "${trsvcid}" -n "${nqn}" \
 				  "${extra[@]}"; then
 			echo "Failed to connect to ${traddr}"
 			return 1
 		fi
+		if [ "${trtype}" = "mpquic" ]; then
+			extra=("${extra[@]:0:${#extra[@]}-2}")
+		fi
 	done
 
-	sleep 1
-	if ! check_bindtodevice "${bind_iface}"; then
-		echo "FAIL: ${trtype} socket not bound to ${bind_iface}"
-		return 1
+	if [[ ! "${trtype}" =~ ^(quic|mpquic)$ ]]; then
+		sleep 1
+		if ! check_bindtodevice "${bind_iface}"; then
+			echo "FAIL: ${trtype} socket not bound to ${bind_iface}"
+			return 1
+		fi
+		echo "PASS: ${trtype} socket bound to ${bind_iface}"
 	fi
-	echo "PASS: ${trtype} socket bound to ${bind_iface}"
 
 	for i in $(seq 1 10); do
 		for dev in /dev/nvme*n1; do
@@ -473,6 +643,13 @@ run_host()
 		return 1
 	fi
 
+	for ctrl in /sys/class/nvme/nvme*; do
+		[ -r "$ctrl/queue_count" ] || continue
+		[ "$(<"$ctrl/subsysnqn")" = "$nqn" ] || continue
+		queues=$(<"$ctrl/queue_count")
+		echo "${ctrl##*/} I/O queues: $((queues - 1))"
+	done
+
 	echo "nvme list"
 	if ! nvme list; then
 		echo "nvme list failed" >&2
@@ -487,12 +664,7 @@ run_host()
 	sleep 1
 
 	echo "fio randread /dev/${devname}"
-	if ! fio --name=global --direct=1 --norandommap --randrepeat=0 \
-		 --ioengine=libaio --thread=1 --blocksize=128k --runtime=10 \
-		 --time_based --rw=randread --numjobs=4 --iodepth=256 \
-		 --group_reporting --size=100% \
-		 --name=libaio_4_256_128k_randread \
-		 --filename="/dev/${devname}"; then
+	if ! run_fio randread libaio_4_256_128k_randread "/dev/${devname}"; then
 		echo "fio randread failed"
 		return 1
 	fi
@@ -500,12 +672,7 @@ run_host()
 	sleep 1
 
 	echo "fio randwrite /dev/${devname}"
-	if ! fio --name=global --direct=1 --norandommap --randrepeat=0 \
-		 --ioengine=libaio --thread=1 --blocksize=128k --runtime=10 \
-		 --time_based --rw=randwrite --numjobs=4 --iodepth=256 \
-		 --group_reporting --size=100% \
-		 --name=libaio_4_256_128k_randwrite \
-		 --filename="/dev/${devname}"; then
+	if ! run_fio randwrite libaio_4_256_128k_randwrite "/dev/${devname}"; then
 		echo "fio randwrite failed"
 		return 1
 	fi
@@ -513,10 +680,42 @@ run_host()
 	#cat /proc/lockdep_stats
 
 	nvme flush "/dev/${devname}"
+
+	if command -v udevadm >/dev/null 2>&1; then
+		udevadm settle --timeout=10
+	fi
+
+	for ctrl in /sys/class/nvme/nvme*; do
+		[ -e "$ctrl/delete_controller" ] || continue
+		[ "$(<"$ctrl/subsysnqn")" = "$nqn" ] || continue
+		disconnect_ctrl
+	done
 }
 
-mptcp_lib_check_tools nvme fio keyctl tlshd
+if [[ "${trtype}" =~ ^(quic|mpquic)$ ]]; then
+	mptcp_lib_check_tools nvme fio
+else
+	mptcp_lib_check_tools nvme fio keyctl tlshd
+fi
 validate_params
+
+if [[ "${trtype}" =~ ^(quic|mpquic)$ ]]; then
+	script_dir=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+	quic_helper="${script_dir}/quic_test"
+	[ -x "${quic_helper}" ] || quic_helper="${script_dir}/../quic_test"
+	if [ ! -x "${quic_helper}" ]; then
+		echo "build quic_test first"
+		exit "${KSFT_FAIL}"
+	fi
+	if ! modprobe nvmet-transport-5 2>/dev/null; then
+		echo "nvmet QUIC transport unavailable; enable CONFIG_NVME_TARGET_QUIC"
+		exit "${KSFT_FAIL}"
+	fi
+	if ! modprobe nvme-quic 2>/dev/null; then
+		echo "NVMe QUIC host transport unavailable; enable CONFIG_NVME_QUIC"
+		exit "${KSFT_FAIL}"
+	fi
+fi
 
 if ! temp_file=$(mktemp --suffix=.raw /tmp/nvme_test.XXXXXX); then
 	echo "Failed to create temp file"
@@ -556,6 +755,8 @@ run_test()
 		mount -t cgroup2 cgroup2 /sys/fs/cgroup
 		$(declare -f check_bindtodevice)
 		$(declare -f set_io_policy)
+		$(declare -f run_fio)
+		$(declare -f disconnect_ctrl)
 		$(declare -f run_host)
 		run_host
 		exit \$?
