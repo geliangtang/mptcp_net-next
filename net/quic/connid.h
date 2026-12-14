@@ -19,8 +19,10 @@ struct quic_common_conn_id {
 	struct quic_conn_id id; /* Connection ID value and its length */
 	struct list_head list;  /* List node for connection ID management */
 	u32 number;  /* Sequence number assigned to this Connection ID */
+	u32 path_id; /* Path associated with this Connection ID */
 	bool hashed; /* true if stored in source_conn_id hash table */
 	bool dead;   /* true if the Connection ID has been retired */
+	bool used;   /* DCID used to send on an additional path */
 };
 
 struct quic_source_conn_id {
@@ -42,28 +44,60 @@ struct quic_conn_id_set {
 	/* Connection ID to use for a new path (e.g., after migration) */
 	struct quic_common_conn_id *alt;
 	struct list_head head; /* List head of available connection IDs */
+	struct quic_common_conn_id **path_active;
 	u8 entry_size; /* Size of each connection ID entry in the list */
 	u8 max_count;  /* active_connection_id_limit in rfc9000#section-18.2 */
-	u8 use_count;  /* Number of non-retired consecutive connection IDs */
-	u8 count;      /* Number of consecutive connection IDs */
+	u8 use_count[QUIC_MP_MAX_PATHS]; /* Non-retired CIDs per path, incl 0 */
+	u8 count;      /* Path 0 consecutive connection IDs */
 	bool source;   /* true if this is a source conn_id set, false if dest */
 };
 
-static inline u32 quic_conn_id_first_number(struct quic_conn_id_set *id_set)
+#define quic_for_each_conn_id(__id_set, __common)			\
+	list_for_each_entry(__common, &((__id_set)->head), list)
+
+static inline u32 quic_conn_id_first_number(struct quic_conn_id_set *id_set,
+					    u32 path_id)
 {
 	struct quic_common_conn_id *common;
 
-	/* The id_set is guaranteed to be non-empty when called (sk is not in
-	 * CLOSE state).
-	 */
-	common = list_first_entry(&id_set->head, struct quic_common_conn_id,
-				  list);
-	return common->number;
+	quic_for_each_conn_id(id_set, common) {
+		if (common->path_id == path_id)
+			return common->number;
+		if (common->path_id > path_id)
+			break;
+	}
+	return U32_MAX;
 }
 
-static inline u32 quic_conn_id_last_number(struct quic_conn_id_set *id_set)
+static inline u32 quic_conn_id_last_number(struct quic_conn_id_set *id_set,
+					   u32 path_id)
 {
-	return quic_conn_id_first_number(id_set) + id_set->count - 1;
+	struct quic_common_conn_id *common;
+
+	/* Only path 0 tracks the length of the consecutive sequence. */
+	if (!path_id) {
+		u32 first = quic_conn_id_first_number(id_set, 0);
+
+		if (!id_set->count || first == U32_MAX)
+			return U32_MAX;
+		return first + id_set->count - 1;
+	}
+
+	list_for_each_entry_reverse(common, &id_set->head, list) {
+		if (common->path_id == path_id)
+			return common->number;
+		if (common->path_id < path_id)
+			break;
+	}
+	return U32_MAX;
+}
+
+static inline u64 quic_conn_id_next_number(struct quic_conn_id_set *id_set,
+					   u32 path_id)
+{
+	u32 last = quic_conn_id_last_number(id_set, path_id);
+
+	return last == U32_MAX ? 0 : (u64)last + 1;
 }
 
 static inline void quic_conn_id_generate(struct quic_conn_id *conn_id)
@@ -78,6 +112,8 @@ static inline void quic_conn_id_generate(struct quic_conn_id *conn_id)
 static inline bool quic_conn_id_select_alt(struct quic_conn_id_set *id_set,
 					   bool active)
 {
+	struct quic_common_conn_id *next;
+
 	if (id_set->alt)
 		return true;
 	/* NAT rebinding: peer keeps using the current source conn_id.
@@ -90,12 +126,16 @@ static inline bool quic_conn_id_select_alt(struct quic_conn_id_set *id_set,
 	/* Treat the prev conn_ids as used.
 	 * Try selecting the next conn_id in the list, unless at the end.
 	 */
-	if (id_set->active->number != quic_conn_id_last_number(id_set)) {
-		id_set->alt = list_next_entry(id_set->active, list);
-		return true;
+	if (id_set->active->number != quic_conn_id_last_number(id_set, 0)) {
+		next = list_next_entry(id_set->active, list);
+		if (&next->list != &id_set->head &&
+		    next->path_id == id_set->active->path_id) {
+			id_set->alt = next;
+			return true;
+		}
 	}
 	/* If there's only one conn_id in the list, reuse the active one. */
-	if (id_set->active->number == quic_conn_id_first_number(id_set)) {
+	if (id_set->active->number == quic_conn_id_first_number(id_set, 0)) {
 		id_set->alt = id_set->active;
 		return true;
 	}
@@ -123,19 +163,26 @@ static inline void quic_conn_id_swap_active(struct quic_conn_id_set *id_set)
 	id_set->alt = active;
 }
 
-/* Choose which destination Connection ID to use for a new path migration if
- * alt is true.
- */
 static inline struct quic_conn_id *
-quic_conn_id_choose(struct quic_conn_id_set *id_set, u8 alt)
+quic_conn_id_active(struct quic_conn_id_set *id_set, u32 path_id)
 {
-	return (alt && id_set->alt) ? &id_set->alt->id : &id_set->active->id;
+	struct quic_common_conn_id *active;
+
+	if (path_id && !id_set->path_active)
+		return NULL;
+	active = path_id ? id_set->path_active[path_id] : id_set->active;
+	return active ? &active->id : NULL;
 }
 
+/* Choose which destination Connection ID to use for a new path migration if
+ * slot is 1, using the alternate destination ID if available.
+ */
 static inline struct quic_conn_id *
-quic_conn_id_active(struct quic_conn_id_set *id_set)
+quic_conn_id_choose(struct quic_conn_id_set *id_set, u8 slot)
 {
-	return &id_set->active->id;
+	if (slot == 1 && id_set->alt)
+		return &id_set->alt->id;
+	return quic_conn_id_active(id_set, quic_mp_path_id(slot));
 }
 
 static inline bool quic_conn_id_dead(struct quic_conn_id *conn_id)
@@ -146,12 +193,22 @@ static inline bool quic_conn_id_dead(struct quic_conn_id *conn_id)
 static inline void quic_conn_id_set_active(struct quic_conn_id_set *id_set,
 					   struct quic_conn_id *active)
 {
-	id_set->active = (struct quic_common_conn_id *)active;
+	struct quic_common_conn_id *cid = (struct quic_common_conn_id *)active;
+
+	if (cid->path_id)
+		id_set->path_active[cid->path_id] = cid;
+	else
+		id_set->active = cid;
 }
 
 static inline u32 quic_conn_id_number(struct quic_conn_id *conn_id)
 {
 	return ((struct quic_common_conn_id *)conn_id)->number;
+}
+
+static inline u32 quic_conn_id_path_id(struct quic_conn_id *conn_id)
+{
+	return container_of(conn_id, struct quic_common_conn_id, id)->path_id;
 }
 
 static inline struct sock *quic_conn_id_sk(struct quic_conn_id *conn_id)
@@ -173,13 +230,16 @@ static inline int quic_conn_id_cmp(struct quic_conn_id *a,
 }
 
 int quic_conn_id_add(struct quic_conn_id_set *id_set,
-		     struct quic_conn_id *conn_id, u32 number, void *data,
-		     gfp_t gfp);
+		     struct quic_conn_id *conn_id, u32 path_id,
+		     u32 number, void *data, gfp_t gfp);
+
 bool quic_conn_id_token_exists(struct quic_conn_id_set *id_set, u8 *token);
-void quic_conn_id_retire(struct quic_conn_id_set *id_set, u32 number);
+void quic_conn_id_retire(struct quic_conn_id_set *id_set, u32 path_id,
+			 u32 number);
+void quic_conn_id_abandon(struct quic_conn_id_set *id_set, u32 path_id);
 
 struct quic_conn_id *quic_conn_id_find(struct quic_conn_id_set *id_set,
-				       u32 number);
+				       u32 path_id, u32 number);
 struct quic_conn_id *quic_conn_id_lookup(struct net *net, u8 *scid, u32 len);
 void quic_conn_id_update_active(struct quic_conn_id_set *id_set, u32 number);
 

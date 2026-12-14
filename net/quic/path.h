@@ -10,11 +10,13 @@
 
 #define QUIC_PATH_MIN_PMTU	1200U
 #define QUIC_PATH_MAX_PMTU	65535U
+#define QUIC_PATH_MTU_EXPIRES	(10 * 60 * HZ)
 
 #define QUIC_MIN_UDP_PAYLOAD	1200
 #define QUIC_MAX_UDP_PAYLOAD	65527
 
 #define QUIC_PATH_ENTROPY_LEN	8
+#define QUIC_PATH_SLOTS		(QUIC_MP_MAX_PATHS + 1)
 
 #define QUIC_PMTUD_RAISE_TIMER_FACTOR	30
 
@@ -59,12 +61,41 @@ struct quic_udp_sock {
 struct quic_path {
 	union quic_addr daddr; /* Destination address */
 	union quic_addr saddr; /* Source address */
+	struct flowi fl;       /* Cached route for this path */
+	struct quic_pmtu_entry *pmtu_entry;
+	struct dst_entry *dst;
+	u32 dst_cookie;
+	u32 pmtu;
+	unsigned long pmtu_stamp;
+	u8 entropy[QUIC_PATH_ENTROPY_LEN];
+	u64 ampl_sndlen;
+	u64 ampl_rcvlen;
+	u64 expires; /* Validation or draining deadline in microseconds */
+	u64 status_seq;
+	u64 peer_status_seq;
+	u8 abandoned:1;
+	u8 used:1;
+	u8 backup:1;
+	u8 peer_backup:1;
+	u8 peer_status_seen:1;
+	u8 validated:1;
+	u8 blocked:1;
+	u8 ecn_enabled:1;
+	u8 ecn_probes; /* U8_MAX after ECN validation fails */
+	u8 validation_probes;
+	u8 cid_waits;
 
 	/* Wrapped UDP socket for receiving QUIC */
 	struct quic_udp_sock *udp_sk;
 	/* Cached UDP tunnel socket and source addr for RCU access */
 	union quic_addr uaddr;
 	struct sock *usk;
+};
+
+struct quic_mp_paths {
+	struct quic_path path[QUIC_PATH_SLOTS - 2];
+	struct quic_cong *cong[QUIC_MP_MAX_PATHS - 1];
+	struct quic_pnspace *space[QUIC_MP_MAX_PATHS - 1];
 };
 
 struct quic_path_group {
@@ -75,12 +106,12 @@ struct quic_path_group {
 	/* Path validation (rfc9000#section-8.2) */
 	u8 entropy[QUIC_PATH_ENTROPY_LEN]; /* Entropy for PATH_CHALLENGE */
 	struct quic_path path[2]; /* Active path (0) and alternate path (1) */
+	struct quic_mp_paths __rcu *mp;
 	seqcount_t path_seq;      /* Protects path[0] during swap */
-	struct flowi fl;          /* Flow info from routing decisions */
 
 	/* Anti-amplification limit (rfc9000#section-8) */
-	u32 ampl_sndlen; /* Bytes sent before address is validated */
-	u32 ampl_rcvlen; /* Bytes received to lift amplification limit */
+	u64 ampl_sndlen; /* Bytes sent before address is validated */
+	u64 ampl_rcvlen; /* Bytes received to lift amplification limit */
 
 	/* MTU discovery handling */
 	struct { /* PLPMTUD probing (rfc8899) */
@@ -92,12 +123,13 @@ struct quic_path_group {
 		u8 probe_count; /* Retry count for current probe_size */
 		u8 state;       /* Probe state machine (rfc8899#section-5.2) */
 	} pl;
+	u32 route_mtu; /* Last route MTU on path 0 */
 	u32 mtu_info; /* PMTU value from received ICMP, pending apply */
+	u8 mtu_path;
 
 	u32 plpmtud_interval;   /* Time interval for the PLPMTUD probe timer */
 	u32 keepalive_interval; /* Time interval to maintain path liveness */
 
-	u8 ecn_probes;  /* ECN probe counter */
 	u8 serv_scid:1; /* Server SCID adopted as DCID from first Initial */
 	u8 validated:1; /* Path validated with PATH_RESPONSE */
 	u8 blocked:1;   /* Blocked by anti-amplification limit */
@@ -110,42 +142,99 @@ struct quic_path_group {
 	u8 pref_addr:1; /* Preferred address offered (rfc9000#section-18.2) */
 	u8 alt_probes;  /* Number of PATH_CHALLENGE probes sent */
 	u8 alt_state;   /* Connection migration state (see above) */
+
+	u8 pending_cids;
+	u8 multipath_enabled:1; /* RFC 10069 negotiated */
+	u8 local_mp_enabled:1;
+	u8 remote_mp_enabled:1;
+	u32 local_max_path_id;
+	u32 remote_max_path_id;
+	u32 remote_initial_max_path_id;
+	u32 max_path_id;
+	u64 cid_retry;  /* Deadline for retrying CID allocation */
 };
+
+static inline void quic_path_seq_begin(struct quic_path_group *paths)
+{
+	local_bh_disable();
+	preempt_disable_nested();
+	write_seqcount_begin(&paths->path_seq);
+}
+
+static inline void quic_path_seq_end(struct quic_path_group *paths)
+{
+	write_seqcount_end(&paths->path_seq);
+	preempt_enable_nested();
+	local_bh_enable();
+}
+
+/* Published once and freed by the RCU-delayed socket destructor.
+ * Readers hold a socket reference or the RCU read lock.
+ */
+static inline struct quic_mp_paths *quic_path_mp(struct quic_path_group *paths)
+{
+	return rcu_dereference_raw(paths->mp);
+}
+
+static inline struct quic_path *quic_path_slot(struct quic_path_group *paths,
+					       u8 slot)
+{
+	if (slot < 2)
+		return &paths->path[slot];
+	return &quic_path_mp(paths)->path[slot - 2];
+}
 
 static inline union quic_addr *quic_path_saddr(struct quic_path_group *paths,
 					       u8 path)
 {
-	return &paths->path[path].saddr;
+	return &quic_path_slot(paths, path)->saddr;
 }
+
+void quic_pmtu_sock_update(struct quic_path_group *paths, u8 slot,
+			   struct sock *sk);
 
 static inline void quic_path_set_saddr(struct quic_path_group *paths, u8 path,
 				       union quic_addr *addr)
 {
-	memcpy(quic_path_saddr(paths, path), addr, sizeof(*addr));
+	struct quic_path *p = quic_path_slot(paths, path);
+
+	quic_pmtu_sock_update(paths, path, NULL);
+	dst_release(p->dst);
+	p->dst = NULL;
+	quic_path_seq_begin(paths);
+	memcpy(&p->saddr, addr, sizeof(*addr));
+	quic_path_seq_end(paths);
 }
 
 static inline union quic_addr *quic_path_daddr(struct quic_path_group *paths,
 					       u8 path)
 {
-	return &paths->path[path].daddr;
+	return &quic_path_slot(paths, path)->daddr;
 }
 
 static inline void quic_path_set_daddr(struct quic_path_group *paths, u8 path,
 				       union quic_addr *addr)
 {
-	memcpy(quic_path_daddr(paths, path), addr, sizeof(*addr));
+	struct quic_path *p = quic_path_slot(paths, path);
+
+	quic_pmtu_sock_update(paths, path, NULL);
+	dst_release(p->dst);
+	p->dst = NULL;
+	quic_path_seq_begin(paths);
+	memcpy(&p->daddr, addr, sizeof(*addr));
+	quic_path_seq_end(paths);
 }
 
 static inline union quic_addr *quic_path_uaddr(struct quic_path_group *paths,
 					       u8 path)
 {
-	return &paths->path[path].uaddr;
+	return &quic_path_slot(paths, path)->uaddr;
 }
 
 static inline struct sock *quic_path_usock(struct quic_path_group *paths,
 					   u8 path)
 {
-	return paths->path[path].usk;
+	return quic_path_slot(paths, path)->usk;
 }
 
 static inline bool quic_path_alt_state(struct quic_path_group *paths, u8 state)
@@ -189,8 +278,8 @@ u32 quic_path_pl_send(struct quic_path_group *paths, s64 number);
 
 void quic_path_get_param(struct quic_path_group *paths,
 			 struct quic_transport_param *p);
-void quic_path_set_param(struct quic_path_group *paths,
-			 struct quic_transport_param *p);
+int quic_path_set_param(struct quic_path_group *paths,
+			struct quic_transport_param *p);
 bool quic_path_pl_confirm(struct quic_path_group *paths,
 			  s64 largest, s64 smallest);
 void quic_path_pl_reset(struct quic_path_group *paths);

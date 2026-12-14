@@ -47,6 +47,7 @@ This implementation offers fundamental support for the following RFCs:
 - RFC9287 - Greasing the QUIC Bit
 - RFC9368 - Compatible Version Negotiation for QUIC
 - RFC9369 - QUIC Version 2
+- RFC10069 - Multipath Extension for QUIC
 
 The socket APIs for QUIC follow the RFC draft [1]_:
 
@@ -186,6 +187,40 @@ Please be aware that tls_client_hello_x509() and tls_server_hello_x509()
 are APIs from net/handshake/. They are used to dispatch the handshake
 request to the userspace tlshd service and subsequently block until the
 handshake process is completed.
+
+Multipath QUIC
+--------------
+
+Multipath support is negotiated when both endpoints advertise the
+``initial_max_path_id`` transport parameter.  The parameter can be enabled
+through ``QUIC_SOCKOPT_TRANSPORT_PARAM`` by setting
+``initial_max_path_id_set``; zero enables the extension without permitting
+additional paths.  This implementation currently supports path IDs 0 through
+7.
+
+Path addresses and use are controlled by the application, as specified by
+RFC 10069.  After the handshake, a client can open an additional path with
+``QUIC_SOCKOPT_PATH`` and ``QUIC_PATH_OPEN``, providing its local and remote
+socket addresses in ``struct quic_path_info``.  The kernel assigns path-local
+packet number, connection ID, congestion-control, validation, routing, and
+anti-amplification state, and validates the path before it can send ordinary
+traffic.  Applications select the path for stream data by setting ``path_id``
+and the ``MSG_QUIC_STREAM_PATH`` flag in ``stream_flags`` of the
+``QUIC_STREAM_INFO`` control message passed to ``sendmsg()``; zero selects the
+initial path.  The flag is required so that an uninitialized ``path_id`` is
+ignored rather than acted on.  Nonzero IDs must refer to an opened, validated
+path.  The same path option supports ``QUIC_PATH_ABANDON``, ``QUIC_PATH_BACKUP``,
+and ``QUIC_PATH_AVAILABLE``.  ``getsockopt()`` with ``QUIC_SOCKOPT_PATH`` returns
+a ``struct quic_path_status`` describing whether a path is used, validated,
+abandoned, and its local and peer backup preference, so an application scheduler
+can observe the peer's status updates.  Address discovery and traffic scheduling
+remain application responsibilities.
+
+After path 0 is abandoned, stream sends without ``MSG_QUIC_STREAM_PATH``
+and datagrams use a remaining validated path.  Explicitly selecting path 0
+fails with ``ENETUNREACH``.  For ``QUIC_SOCKOPT_CONNECTION_ID``, set
+``path_id`` in ``struct quic_connection_id_info`` to select the path whose
+connection IDs are queried or changed.  Sequence numbers are per path.
 
 The QUIC module is currently labeled as "EXPERIMENTAL".
 

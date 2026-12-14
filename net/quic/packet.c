@@ -13,6 +13,7 @@
 #include <crypto/algapi.h>
 
 #include "socket.h"
+#include "multipath.h"
 
 #define QUIC_HLEN		1
 
@@ -264,12 +265,28 @@ void quic_packet_rcv_err_pmtu(struct sock *sk)
 	struct quic_packet *packet = quic_packet(sk);
 	u32 pathmtu, info, taglen;
 	struct dst_entry *dst;
+	union quic_addr *da;
 	bool reset_timer;
+	u8 path;
 
 	if (quic_is_closed(sk))
 		return;
 
+	path = paths->mtu_path;
+	if (path && (quic_path_slot(paths, path)->abandoned ||
+		     !quic_path_daddr(paths, path)->v4.sin_port))
+		return;
 	info = clamp(paths->mtu_info, QUIC_PATH_MIN_PMTU, QUIC_PATH_MAX_PMTU);
+	if (path) {
+		quic_path_slot(paths, path)->pmtu = info;
+		quic_path_slot(paths, path)->pmtu_stamp = jiffies;
+		if (path > 1) {
+			da = quic_path_daddr(paths, path);
+			quic_packet_mss_update(sk, info - quic_encap_len(da),
+					       quic_mp_path_id(path));
+		}
+		return;
+	}
 	/* If PLPMTUD is not enabled, update MSS using route and ICMP info. */
 	if (!paths->plpmtud_interval) {
 		/* Ensure we have a dst cached for update_pmtu().
@@ -279,7 +296,7 @@ void quic_packet_rcv_err_pmtu(struct sock *sk)
 		if (quic_packet_config(sk, QUIC_CRYPTO_APP, 0))
 			return;
 
-		dst = __sk_dst_get(sk);
+		dst = paths->path[0].dst;
 		if (dst) {
 			dst->ops->update_pmtu(dst, sk, NULL, info, true);
 			/* Invalidate cached dst. Next quic_packet_route()
@@ -287,7 +304,8 @@ void quic_packet_rcv_err_pmtu(struct sock *sk)
 			 * from the newly created route exception and call
 			 * quic_packet_mss_update().
 			 */
-			__sk_dst_reset(sk);
+			dst_release(dst);
+			paths->path[0].dst = NULL;
 		}
 		return;
 	}
@@ -302,25 +320,32 @@ void quic_packet_rcv_err_pmtu(struct sock *sk)
 	if (reset_timer)
 		quic_timer_reset(sk, QUIC_TIMER_PMTU, paths->plpmtud_interval);
 	if (pathmtu)
-		quic_packet_mss_update(sk, pathmtu + taglen);
+		quic_packet_mss_update(sk, pathmtu + taglen, 0);
 }
 
 /* Handle ICMP Toobig packet and update QUIC socket path MTU. */
 static int quic_packet_rcv_err(struct sock *sk, struct sk_buff *skb)
 {
 	union quic_addr daddr, saddr;
+	struct sock *usk = sk;
+	u8 path = 0;
 	u32 info;
+
+	if (quic_get_mtu_info(skb, &info))
+		return 0;
 
 	/* ICMP embeds the original outgoing QUIC packet, so saddr/daddr are
 	 * reversed compared to incoming packets. Only address-based socket
 	 * lookup is possible in this case.
 	 */
 	quic_get_msg_addrs(skb, &daddr, &saddr);
-	sk = quic_sock_lookup(skb, &saddr, &daddr, sk, NULL);
+	sk = quic_sock_lookup(skb, &saddr, &daddr, usk, NULL);
+	if (!sk)
+		sk = quic_sock_lookup_pmtu(skb, &saddr, &daddr, usk, &path);
 	if (!sk)
 		return -ENOENT;
 
-	if (quic_get_mtu_info(skb, &info) || !quic_sk_accept_pmtu(sk, skb)) {
+	if (!quic_sk_accept_pmtu(sk, skb)) {
 		sock_put(sk);
 		return 0;
 	}
@@ -328,6 +353,7 @@ static int quic_packet_rcv_err(struct sock *sk, struct sk_buff *skb)
 	/* Success: update socket path MTU info. */
 	bh_lock_sock(sk);
 	quic_paths(sk)->mtu_info = info;
+	quic_paths(sk)->mtu_path = path;
 	if (sock_owned_by_user(sk)) {
 		/* Socket locked by userspace. Defer MTU processing via
 		 * release_cb. Hold socket reference to prevent it being
@@ -427,7 +453,7 @@ static int quic_packet_get_alpn(struct sk_buff *skb, struct quic_data *alpn)
 		return err;
 	cb->sync = 1;
 	net = sock_net(sk);
-	err = quic_crypto_decrypt(crypto, skb, GFP_KERNEL);
+	err = quic_crypto_decrypt(crypto, skb, 0, GFP_KERNEL);
 	if (err) {
 		QUIC_INC_STATS(net, QUIC_MIB_PKT_DECDROP);
 		return err;
@@ -578,6 +604,7 @@ static struct sock *quic_packet_get_sock(struct sk_buff *skb, struct sock *usk)
 					      QUIC_CONN_ID_DEF_LEN);
 		if (conn_id) {
 			cb->seqno = quic_conn_id_number(conn_id);
+			cb->path_id = quic_conn_id_path_id(conn_id);
 			return quic_conn_id_sk(conn_id);
 		}
 
@@ -705,7 +732,7 @@ static int quic_packet_retry_create_and_xmit(struct sock *sk)
 
 	/* Clear routing cache and compute flow route. */
 	__sk_dst_reset(sk);
-	err = quic_flow_route(sk, da, &packet->daddr, &fl);
+	err = quic_flow_route(sk, da, &packet->daddr, &fl, NULL, NULL);
 	if (err < 0)
 		return err;
 
@@ -761,7 +788,7 @@ static int quic_packet_retry_create_and_xmit(struct sock *sk)
 	quic_put_data(p, tag, QUIC_TAG_LEN);
 
 	/* Transmit the Retry packet. */
-	quic_lower_xmit(sk, skb, da, &fl);
+	quic_lower_xmit(sk, skb, da, &fl, sk_dst_get(sk));
 	return 0;
 }
 
@@ -799,7 +826,7 @@ static int quic_packet_version_create_and_xmit(struct sock *sk, gfp_t gfp)
 
 	/* Clear routing cache and compute flow route. */
 	__sk_dst_reset(sk);
-	err = quic_flow_route(sk, da, &packet->daddr, &fl);
+	err = quic_flow_route(sk, da, &packet->daddr, &fl, NULL, NULL);
 	if (err < 0)
 		return err;
 
@@ -835,7 +862,7 @@ static int quic_packet_version_create_and_xmit(struct sock *sk, gfp_t gfp)
 		p = quic_put_int(p, quic_versions[i][0], QUIC_VERSION_LEN);
 
 	/* Transmit the Version Negotiation packet. */
-	quic_lower_xmit(sk, skb, da, &fl);
+	quic_lower_xmit(sk, skb, da, &fl, sk_dst_get(sk));
 	return 0;
 }
 
@@ -882,7 +909,7 @@ static int quic_packet_stateless_reset_create_and_xmit(struct sock *sk, u32 len,
 
 	/* Clear routing cache and compute flow route. */
 	__sk_dst_reset(sk);
-	err = quic_flow_route(sk, da, &packet->daddr, &fl);
+	err = quic_flow_route(sk, da, &packet->daddr, &fl, NULL, NULL);
 	if (err < 0)
 		return err;
 
@@ -912,7 +939,7 @@ static int quic_packet_stateless_reset_create_and_xmit(struct sock *sk, u32 len,
 	quic_put_data(p, token, QUIC_CONN_ID_TOKEN_LEN);
 
 	/* Transmit the Stateless Reset packet. */
-	quic_lower_xmit(sk, skb, da, &fl);
+	quic_lower_xmit(sk, skb, da, &fl, sk_dst_get(sk));
 	return 0;
 }
 
@@ -930,9 +957,9 @@ static int quic_packet_refuse_close_create_and_xmit(struct sock *sk,
 	int err;
 
 	/* Set our DCID = client's SCID, and our SCID = client's DCID. */
-	active = quic_conn_id_active(quic_dest(sk));
+	active = quic_conn_id_active(quic_dest(sk), 0);
 	quic_conn_id_update(active, packet->scid.data, packet->scid.len);
-	active = quic_conn_id_active(quic_source(sk));
+	active = quic_conn_id_active(quic_source(sk), 0);
 	quic_conn_id_update(active, packet->dcid.data, packet->dcid.len);
 	/* Use path[1] for sending; path[0] remains for listening only. */
 	quic_path_set_saddr(paths, 1, &packet->daddr);
@@ -1151,7 +1178,7 @@ static int quic_packet_listen_process(struct sock *sk, struct sk_buff *skb,
 		err = quic_crypto_verify_token(crypto, &packet->saddr,
 					       sizeof(packet->saddr), &odcid,
 					       token.data, token.len,
-					       quic_cong(sk)->initial_srtt);
+					       quic_cong(sk, 0)->initial_srtt);
 		if (err) {
 			if (!retry) {
 				err = quic_packet_retry_create_and_xmit(sk);
@@ -1273,7 +1300,7 @@ static int quic_packet_retry_process(struct sock *sk, struct sk_buff *skb)
 	 * Connection ID field that is identical to the Destination Connection
 	 * ID field of its Initial packet.
 	 */
-	active = quic_conn_id_active(quic_dest(sk));
+	active = quic_conn_id_active(quic_dest(sk), 0);
 	if (active->len == packet->scid.len &&
 	    !memcmp(active->data, packet->scid.data, active->len)) {
 		err = -EINVAL;
@@ -1511,7 +1538,7 @@ static int quic_packet_process_error(struct sock *sk, struct sk_buff *skb,
 	}
 
 send:
-	quic_outq_transmit_close(sk, cb->errframe, cb->errcode);
+	quic_outq_transmit_close(sk, cb->errframe, cb->errcode, GFP_ATOMIC);
 	kfree_skb(skb);
 	return err;
 }
@@ -1652,8 +1679,8 @@ static int quic_packet_handshake_process(struct sock *sk, struct sk_buff *skb,
 	struct quic_path_group *paths = quic_paths(sk);
 	struct quic_packet *packet = quic_packet(sk);
 	struct quic_skb_cb *cb = QUIC_SKB_CB(skb);
+	struct quic_cong *cong = quic_cong(sk, 0);
 	struct quic_inqueue *inq = quic_inq(sk);
-	struct quic_cong *cong = quic_cong(sk);
 	bool is_serv = quic_is_serv(sk);
 	struct net *net = sock_net(sk);
 	struct quic_conn_id *conn_id;
@@ -1715,12 +1742,12 @@ static int quic_packet_handshake_process(struct sock *sk, struct sk_buff *skb,
 
 		cb->level = packet->level;
 		crypto = quic_crypto(sk, cb->level);
-		space = quic_pnspace(sk, cb->level);
+		space = quic_pnspace(sk, cb->level, 0);
 
 		/* Set highest received PN for PN decode during decryption. */
 		cb->number = space->max_pn_seen;
 		cb->crypto_done = quic_packet_decrypt_done;
-		err = quic_crypto_decrypt(crypto, skb, gfp);
+		err = quic_crypto_decrypt(crypto, skb, 0, gfp);
 		if (err) {
 			if (err == -EKEYEXPIRED) {
 				cb->errcode =
@@ -1831,7 +1858,7 @@ skip:
 			 * packets and a PTO to ensure acknowledgments are
 			 * received.
 			 */
-			quic_outq_retransmit_mark(sk, cb->level);
+			quic_outq_retransmit_mark(sk, cb->level, 0);
 			quic_outq_update_loss_timer(sk);
 		}
 
@@ -1841,7 +1868,7 @@ skip:
 		 * for subsequent packets, including any 0-RTT packets.
 		 */
 		if (!is_serv && !paths->serv_scid) {
-			conn_id = quic_conn_id_active(quic_dest(sk));
+			conn_id = quic_conn_id_active(quic_dest(sk), 0);
 			quic_conn_id_update(conn_id, packet->scid.data,
 					    packet->scid.len);
 			paths->serv_scid = 1;
@@ -1908,7 +1935,7 @@ next:
 		inq->sack_flag = QUIC_SACK_FLAG_XMIT;
 	}
 out:
-	quic_timer_reset(sk, QUIC_TIMER_PATH, paths->keepalive_interval);
+	quic_timer_reset_path(sk);
 
 	if (err)
 		return quic_packet_process_error(sk, skb, err);
@@ -1924,13 +1951,22 @@ static int quic_packet_path_alt_detect(struct sock *sk, struct sk_buff *skb,
 				       gfp_t gfp)
 {
 	struct quic_conn_id_set *source = quic_source(sk);
+	struct quic_path_group *paths = quic_paths(sk);
 	struct quic_conn_id_set *dest = quic_dest(sk);
 	struct quic_packet *packet = quic_packet(sk);
 	struct quic_skb_cb *cb = QUIC_SKB_CB(skb);
-	u64 seqno;
+	struct quic_path_cid_info info = {};
+
+	if (packet->path_id) {
+		quic_mp_update_addrs(sk, skb);
+		return 0;
+	}
+
+	if (paths->path[0].abandoned)
+		return 0;
 
 	/* Detect alternate path if migration occurred. */
-	cb->path = quic_path_detect_alt(quic_paths(sk), &packet->daddr,
+	cb->path = quic_path_detect_alt(paths, &packet->daddr,
 					&packet->saddr, sk);
 	if (!cb->path ||
 	    quic_conn_id_select_alt(dest, cb->seqno == source->active->number))
@@ -1939,8 +1975,8 @@ static int quic_packet_path_alt_detect(struct sock *sk, struct sk_buff *skb,
 	/* Send RETIRE_CONNECTION_ID frame to request a new dest connection ID
 	 * if no alternative one.
 	 */
-	seqno = quic_conn_id_first_number(dest);
-	quic_outq_transmit_frame(sk, QUIC_FRAME_RETIRE_CONNECTION_ID, &seqno, 0,
+	info.value = quic_conn_id_first_number(dest, 0);
+	quic_outq_transmit_frame(sk, QUIC_FRAME_RETIRE_CONNECTION_ID, &info, 0,
 				 false, gfp);
 	return -EAGAIN;
 }
@@ -1990,9 +2026,8 @@ static void quic_packet_path_alt_process(struct sock *sk, struct sk_buff *skb,
 
 /* Final processing steps for a 1-RTT QUIC packet. */
 static int quic_packet_app_process_done(struct sock *sk, struct sk_buff *skb,
-					gfp_t gfp)
+					struct quic_pnspace *space, gfp_t gfp)
 {
-	struct quic_pnspace *space = quic_pnspace(sk, QUIC_CRYPTO_APP);
 	struct quic_stream_table *streams = quic_streams(sk);
 	struct quic_path_group *paths = quic_paths(sk);
 	struct quic_packet *packet = quic_packet(sk);
@@ -2002,7 +2037,8 @@ static int quic_packet_app_process_done(struct sock *sk, struct sk_buff *skb,
 	u16 type;
 
 	/* Only process migration on the latest PN seen. */
-	if (cb->number == space->max_pn_seen)
+	if (!space->path_id && !paths->path[0].abandoned &&
+	    cb->number == space->max_pn_seen)
 		quic_packet_path_alt_process(sk, skb, gfp);
 
 	if (packet->has_sack) {
@@ -2011,7 +2047,8 @@ static int quic_packet_app_process_done(struct sock *sk, struct sk_buff *skb,
 		 * QUIC senders use acknowledgments to detect lost packets and
 		 * a PTO to ensure acknowledgments are received.
 		 */
-		quic_outq_retransmit_mark(sk, QUIC_CRYPTO_APP);
+		quic_outq_retransmit_mark(sk, QUIC_CRYPTO_APP,
+					  space->path_id);
 		quic_outq_update_loss_timer(sk);
 	}
 
@@ -2037,7 +2074,8 @@ static int quic_packet_app_process_done(struct sock *sk, struct sk_buff *skb,
 		goto out; /* No ACK-eliciting frame: skip ACK. */
 
 	if (packet->ack_immediate || cb->number < space->max_pn_seen ||
-	    cb->path) {
+	    cb->path == 1 ||
+	    (paths->multipath_enabled && space->sack_pending)) {
 		space->need_sack = 1; /* ACK needed for this packet space. */
 		space->sack_path = cb->path; /* ACK on same path as packet. */
 		space->sack_pending = 0;
@@ -2071,8 +2109,7 @@ out:
 	}
 	/* Shared path timer: keepalive when not ALT probing. */
 	if (!quic_path_alt_state(paths, QUIC_PATH_ALT_PROBING))
-		quic_timer_reset(sk, QUIC_TIMER_PATH,
-				 paths->keepalive_interval);
+		quic_timer_reset_path(sk);
 	consume_skb(skb);
 	return 0;
 }
@@ -2081,12 +2118,12 @@ out:
 static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 				   gfp_t gfp)
 {
-	struct quic_pnspace *space = quic_pnspace(sk, QUIC_CRYPTO_APP);
 	struct quic_crypto *crypto = quic_crypto(sk, QUIC_CRYPTO_APP);
 	struct quic_packet *packet = quic_packet(sk);
 	struct quic_skb_cb *cb = QUIC_SKB_CB(skb);
 	struct net *net = sock_net(sk);
 	struct quic_frame frame = {};
+	struct quic_pnspace *space;
 	u8 taglen, key_phase;
 	int err = 0;
 
@@ -2127,6 +2164,11 @@ static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 			goto err;
 		return 0;
 	}
+	space = quic_mp_recv_path(sk, cb, gfp);
+	if (IS_ERR(space)) {
+		err = PTR_ERR(space);
+		goto err;
+	}
 
 	if (!crypto->recv_ready) {
 		/* Queue to backlog until 1-RTT keys are ready. */
@@ -2161,7 +2203,7 @@ static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 	if (cb->resume || !cb->number_len)
 		cb->number = space->max_pn_seen;
 	cb->crypto_done = quic_packet_decrypt_done;
-	err = quic_crypto_decrypt(crypto, skb, gfp);
+	err = quic_crypto_decrypt(crypto, skb, packet->path_id, gfp);
 	if (err) {
 		if (err == -EKEYEXPIRED) {
 			cb->errcode = QUIC_TRANSPORT_ERROR_AEAD_LIMIT_REACHED;
@@ -2205,7 +2247,7 @@ static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 
 	/* Use packet arrival time as current (may be from backlog). */
 	space->time = cb->time;
-	quic_cong(sk)->time = cb->time;
+	quic_cong(sk, packet->path_id)->time = cb->time;
 	err = quic_pnspace_check(space, cb->number);
 	if (err) {
 		if (err > 0) { /* ACK if PN already marked. */
@@ -2217,7 +2259,7 @@ static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 		goto err;
 	}
 
-	if (cb->number >= space->max_pn_seen) {
+	if (packet->path_id || cb->number >= space->max_pn_seen) {
 		/* Only detect migration on the latest PN seen. */
 		err = quic_packet_path_alt_detect(sk, skb, gfp);
 		if (err)
@@ -2235,6 +2277,9 @@ static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 		QUIC_INC_STATS(net, QUIC_MIB_PKT_INVFRMDROP);
 		goto err;
 	}
+	if (quic_paths(sk)->multipath_enabled &&
+	    quic_pnspace_new_gap(space, cb->number))
+		packet->ack_immediate = 1;
 	/* Mark packet number as received for ACK generation. */
 	err = quic_pnspace_mark(space, cb->number, gfp);
 	if (err)
@@ -2250,7 +2295,7 @@ static int quic_packet_app_process(struct sock *sk, struct sk_buff *skb,
 	quic_pnspace_inc_ecn_local(space, quic_get_msg_ecn(skb));
 
 out:
-	return quic_packet_app_process_done(sk, skb, gfp);
+	return quic_packet_app_process_done(sk, skb, space, gfp);
 
 err:
 	return quic_packet_process_error(sk, skb, err);
@@ -2337,9 +2382,11 @@ static void quic_packet_pack_frames(struct sock *sk, struct sk_buff *skb,
 	struct quic_frame_frag *frag;
 	struct quic_pnspace *space;
 	u8 *p = skb->data + off;
+	struct quic_path *path;
 	s64 number;
+	bool ecn;
 
-	space = quic_pnspace(sk, packet->level);
+	space = quic_pnspace(sk, packet->level, packet->path_id);
 	number = space->next_pn++;
 
 	/* Store packet metadata in skb CB for later use (e.g., encryption). */
@@ -2347,7 +2394,7 @@ static void quic_packet_pack_frames(struct sock *sk, struct sk_buff *skb,
 	cb->number_offset = off;
 	cb->number = number;
 	cb->level = packet->level;
-	cb->path = packet->path;
+	cb->seqno = packet->path;
 
 	p = quic_put_int(p, number, cb->number_len); /* Write packet number. */
 
@@ -2387,9 +2434,17 @@ static void quic_packet_pack_frames(struct sock *sk, struct sk_buff *skb,
 	/* Track bytes sent before address validation to respect amplification
 	 * limits for server.
 	 */
-	if (quic_is_serv(sk) && !paths->validated)
+	if (quic_is_serv(sk) && packet->path > 1 &&
+	    !quic_path_slot(paths, packet->path)->validated)
+		quic_path_slot(paths, packet->path)->ampl_sndlen += packet->len;
+	else if (quic_is_serv(sk) && !paths->validated)
 		paths->ampl_sndlen += packet->len;
 
+	path = quic_path_slot(paths, packet->path);
+	ecn = packet->level == QUIC_CRYPTO_APP &&
+	      (packet->path_id || !paths->alt_state);
+	if (ecn && path->ecn_enabled)
+		cb->ecn = INET_ECN_ECT_0;
 	if (!sent) /* Packet doesn't need ACK/loss tracking. */
 		return;
 
@@ -2405,13 +2460,12 @@ static void quic_packet_pack_frames(struct sock *sk, struct sk_buff *skb,
 	 * The endpoint sets an ECT(0) codepoint in the IP header of early
 	 * outgoing packets sent on a new path to the peer.
 	 */
-	if (packet->level == QUIC_CRYPTO_APP &&
-	    paths->ecn_probes < QUIC_MAX_ECN_PROBES &&
-	    quic_path_alt_state(paths, QUIC_PATH_ALT_NONE)) {
-		paths->ecn_probes++;
+	if (ecn && !path->ecn_enabled &&
+	    path->ecn_probes < QUIC_MAX_ECN_PROBES) {
+		path->ecn_probes++;
 		cb->ecn = INET_ECN_ECT_0;
-		sent->ecn = INET_ECN_ECT_0;
 	}
+	sent->ecn = cb->ecn;
 	/* Fill metadata for this sent packet.  Convert CRYPTO level to PN
 	 * space level since 0-RTT and 1-RTT share PN space.
 	 */
@@ -2419,6 +2473,7 @@ static void quic_packet_pack_frames(struct sock *sk, struct sk_buff *skb,
 	sent->sent_time = now;
 	sent->len = packet->len;
 	sent->level = (packet->level % QUIC_CRYPTO_EARLY);
+	sent->path_id = packet->path_id;
 
 	space->inflight += sent->len;
 	outq->inflight += sent->len;
@@ -2426,7 +2481,8 @@ static void quic_packet_pack_frames(struct sock *sk, struct sk_buff *skb,
 	quic_outq_packet_sent_tail(sk, sent);
 
 	/* Call cong.on_packet_sent() where it does pacing time update. */
-	quic_cong_on_packet_sent(quic_cong(sk), sent->sent_time, sent->len,
+	quic_cong_on_packet_sent(quic_cong(sk, packet->path_id),
+				 sent->sent_time, sent->len,
 				 number);
 	/* Refresh loss detection timer after sending data. */
 	quic_outq_update_loss_timer(sk);
@@ -2441,7 +2497,6 @@ static struct quic_packet_sent *quic_packet_sent_alloc(u16 frames, gfp_t gfp)
 	if (sent) {
 		sent->frames = 0;
 		sent->gap = 0;
-		sent->ecn = 0;
 	}
 
 	return sent;
@@ -2600,12 +2655,12 @@ static struct sk_buff *quic_packet_handshake_create(struct sock *sk, gfp_t gfp)
 	p = quic_put_int(p, packet->version, QUIC_VERSION_LEN);
 
 	/* Write Destination Connection ID. */
-	active = quic_conn_id_active(dest);
+	active = quic_conn_id_active(dest, 0);
 	p = quic_put_int(p, active->len, 1);
 	p = quic_put_data(p, active->data, active->len);
 
 	/* Write Source Connection ID. */
-	active = quic_conn_id_active(source);
+	active = quic_conn_id_active(source, 0);
 	p = quic_put_int(p, active->len, 1);
 	p = quic_put_data(p, active->data, active->len);
 
@@ -2632,7 +2687,7 @@ static int quic_packet_number_check(struct sock *sk, gfp_t gfp)
 	struct quic_pnspace *space;
 
 	/* Check if the next packet number is within the allowed range. */
-	space = quic_pnspace(sk, packet->level);
+	space = quic_pnspace(sk, packet->level, packet->path_id);
 	if (space->next_pn + 1 <= QUIC_PN_MAX)
 		return 0;
 
@@ -2677,6 +2732,12 @@ static struct sk_buff *quic_packet_app_create(struct sock *sk, gfp_t gfp)
 	struct quichdr *hdr;
 	u32 len, hlen;
 	u16 off;
+
+	active = quic_conn_id_choose(id_set, packet->path);
+	if (WARN_ON_ONCE(!active)) {
+		quic_outq_retransmit_list(sk, &packet->frame_list);
+		return NULL;
+	}
 
 	if (packet->frames) {
 		if (packet->path_validating) {
@@ -2729,7 +2790,6 @@ static struct sk_buff *quic_packet_app_create(struct sock *sk, gfp_t gfp)
 	hdr->pnl = QUIC_PACKET_NUMBER_LEN - 1;
 
 	/* Choose the active destination connection ID based on path. */
-	active = quic_conn_id_choose(id_set, packet->path);
 	quic_put_data((u8 *)hdr + QUIC_HLEN, active->data, active->len);
 	off = (u16)(active->len + sizeof(struct quichdr));
 
@@ -2739,20 +2799,21 @@ static struct sk_buff *quic_packet_app_create(struct sock *sk, gfp_t gfp)
 }
 
 /* Update the MSS and inform congestion control. */
-void quic_packet_mss_update(struct sock *sk, u32 mss)
+void quic_packet_mss_update(struct sock *sk, u32 mss, u32 path_id)
 {
 	struct quic_packet *packet = quic_packet(sk);
 	struct quic_outqueue *outq = quic_outq(sk);
-	struct quic_cong *cong = quic_cong(sk);
+	struct quic_cong *cong = quic_cong(sk, path_id);
 
 	/* Limit MSS for regular QUIC packets to the max UDP payload size. */
 	if (outq->max_udp_payload_size && mss > outq->max_udp_payload_size)
 		mss = outq->max_udp_payload_size;
-	packet->mss = (u16)mss;
+	if (quic_mp_path_id(packet->path) == path_id)
+		packet->mss = (u16)mss;
 
 	/* Update congestion control with new payload space (including tag). */
-	quic_cong_set_mss(cong, packet->mss);
-	quic_outq_sync_window(sk, cong->window);
+	quic_cong_set_mss(cong, mss);
+	quic_outq_sync_window(sk);
 }
 
 /* Perform routing for the QUIC packet on the specified path, update header
@@ -2763,22 +2824,47 @@ int quic_packet_route(struct sock *sk)
 	struct quic_path_group *paths = quic_paths(sk);
 	struct quic_packet *packet = quic_packet(sk);
 	union quic_addr *sa, *da;
+	struct quic_path *path;
 	u32 pmtu;
 	int err;
 
 	da = quic_path_daddr(paths, packet->path);
 	sa = quic_path_saddr(paths, packet->path);
-	err = quic_flow_route(sk, da, sa, &paths->fl);
-	if (err)
-		return err < 0 ? err : 0;
+	path = quic_path_slot(paths, packet->path);
+	err = quic_flow_route(sk, da, sa, &path->fl, &path->dst,
+			      &path->dst_cookie);
+	if (err < 0)
+		return err;
 
+	if (packet->path && sa->v4.sin_port && !path->pmtu_entry)
+		quic_pmtu_sock_update(paths, packet->path, sk);
+	if (!packet->path && __sk_dst_get(sk) != path->dst)
+		sk_dst_set(sk, dst_clone(path->dst));
 	packet->hlen = quic_encap_len(da);
-	pmtu = clamp(dst_mtu(__sk_dst_get(sk)),
+	pmtu = clamp(dst_mtu(path->dst),
 		     QUIC_PATH_MIN_PMTU, QUIC_PATH_MAX_PMTU);
-	quic_packet_mss_update(sk, pmtu - packet->hlen);
+	if (path->pmtu &&
+	    time_before(jiffies, path->pmtu_stamp + QUIC_PATH_MTU_EXPIRES))
+		pmtu = min(pmtu, path->pmtu);
+	/* The migration probe shares path 0's controller. Do not replace
+	 * its validated MSS until the alternate path is promoted.
+	 */
+	if (packet->path == 1) {
+		u32 limit = quic_outq(sk)->max_udp_payload_size;
 
-	quic_path_pl_reset(paths);
-	quic_timer_reset(sk, QUIC_TIMER_PMTU, paths->plpmtud_interval);
+		packet->mss = min_not_zero(pmtu - packet->hlen, limit);
+		return 0;
+	}
+	if (!packet->path && paths->route_mtu == pmtu) {
+		packet->mss = quic_cong(sk, 0)->mss;
+		return 0;
+	}
+	quic_packet_mss_update(sk, pmtu - packet->hlen, packet->path_id);
+	if (!packet->path) {
+		paths->route_mtu = pmtu;
+		quic_path_pl_reset(paths);
+		quic_timer_reset(sk, QUIC_TIMER_PMTU, paths->plpmtud_interval);
+	}
 	return 0;
 }
 
@@ -2799,7 +2885,7 @@ u16 quic_packet_overhead(struct sock *sk, u8 level, u8 path)
 
 	len += 1; /* Length byte for DCID. */
 	/* Length byte + SCID length. */
-	len += 1 + quic_conn_id_active(source)->len;
+	len += 1 + quic_conn_id_active(source, 0)->len;
 	/* Include token for Initial packets. */
 	if (level == QUIC_CRYPTO_INITIAL)
 		len += quic_var_len(quic_token(sk)->len) + quic_token(sk)->len;
@@ -2815,10 +2901,20 @@ u16 quic_packet_overhead(struct sock *sk, u8 level, u8 path)
 int quic_packet_config(struct sock *sk, u8 level, u8 path)
 {
 	struct quic_packet *packet = quic_packet(sk);
+	u32 path_id = quic_mp_path_id(path);
+	int err;
+
+	err = quic_mp_prepare_path(sk, path_id);
+	if (err)
+		return err;
 
 	/* If packet already has data, no need to reconfigure. */
 	if (!quic_packet_empty(packet))
 		return 0;
+
+	/* A pending bundle still needs the previous path's route. */
+	if (packet->head && packet->path != path)
+		quic_packet_flush(sk);
 
 	packet->path_validating = 0;
 	packet->ipfragok = 0;
@@ -2827,6 +2923,7 @@ int quic_packet_config(struct sock *sk, u8 level, u8 path)
 	packet->last = 0;
 
 	packet->level = level;
+	packet->path_id = path_id;
 	packet->overhead = quic_packet_overhead(sk, level, path);
 	packet->len = packet->overhead + quic_packet_taglen(packet);
 
@@ -2836,23 +2933,20 @@ int quic_packet_config(struct sock *sk, u8 level, u8 path)
 	 */
 	packet->ipfragok = level && !!quic_paths(sk)->plpmtud_interval;
 
-	if (packet->path != path) {
-		/* Path changed; update and reset routing cache */
-		packet->path = path;
-		__sk_dst_reset(sk);
-	}
+	packet->path = path;
 
 	/* Perform routing and MSS update for the configured packet. */
 	return quic_packet_route(sk);
 }
 
-int quic_packet_update(struct sock *sk, u8 level, bool force)
+int quic_packet_update(struct sock *sk, u8 level, u8 path, bool force)
 {
 	struct quic_packet *packet = quic_packet(sk);
 
-	if (!force && packet->level == level && !packet->path)
+	if (!force && packet->level == level && packet->path == path &&
+	    !quic_path_slot(quic_paths(sk), path)->abandoned)
 		return 0;
-	return quic_packet_config(sk, level, 0);
+	return quic_packet_config(sk, level, path);
 }
 
 static int quic_packet_xmit(struct sock *sk, struct sk_buff *skb, gfp_t gfp);
@@ -2871,7 +2965,7 @@ void quic_packet_flush_txq(struct sock *sk)
 
 	while ((skb = __skb_dequeue(head)) != NULL) {
 		cb = QUIC_SKB_CB(skb);
-		if (quic_packet_config(sk, cb->level, cb->path)) {
+		if (quic_packet_config(sk, cb->level, cb->seqno)) {
 			kfree_skb(skb);
 			continue;
 		}
@@ -2980,7 +3074,8 @@ static int quic_packet_xmit(struct sock *sk, struct sk_buff *skb, gfp_t gfp)
 		quic_packet_key_update_schedule(sk);
 
 	cb->crypto_done = quic_packet_encrypt_done;
-	err = quic_crypto_encrypt(quic_crypto(sk, packet->level), skb, gfp);
+	err = quic_crypto_encrypt(quic_crypto(sk, packet->level), skb,
+				  packet->path_id, gfp);
 	if (err) {
 		if (err == -EKEYEXPIRED && !quic_is_closed(sk)) {
 			u32 errcode = QUIC_TRANSPORT_ERROR_AEAD_LIMIT_REACHED;
@@ -2999,6 +3094,7 @@ static int quic_packet_xmit(struct sock *sk, struct sk_buff *skb, gfp_t gfp)
 		QUIC_INC_STATS(net, QUIC_MIB_PKT_ENCFASTPATHS);
 
 xmit:
+	quic_mp_cid_sent(quic_dest(sk), packet->path_id, skb);
 	if (quic_packet_bundle(sk, skb))
 		quic_packet_flush(sk);
 	return 0;
@@ -3041,9 +3137,10 @@ void quic_packet_flush(struct sock *sk)
 	struct quic_packet *packet = quic_packet(sk);
 
 	if (packet->head) {
-		quic_lower_xmit(sk, packet->head,
-				quic_path_daddr(paths, packet->path),
-				&paths->fl);
+		struct quic_path *path = quic_path_slot(paths, packet->path);
+
+		quic_lower_xmit(sk, packet->head, &path->daddr, &path->fl,
+				dst_clone(path->dst));
 		packet->head = NULL;
 	}
 }

@@ -31,6 +31,7 @@
 struct quic_hashinfo {
 	struct quic_shash_table shash; /* Source connection ID hashtable */
 	struct quic_shash_table lhash; /* Listening sock hashtable */
+	struct quic_shash_table phash; /* PMTU lookup by path addresses */
 	struct quic_shash_table chash; /* Connection sock hashtable */
 	struct quic_uhash_table uhash; /* UDP sock hashtable */
 };
@@ -60,6 +61,11 @@ u32 quic_sock_hash(struct net *net, union quic_addr *s, union quic_addr *d)
 struct quic_shash_head *quic_sock_head(u32 hash)
 {
 	return &quic_hashinfo.chash.hash[hash];
+}
+
+struct quic_shash_head *quic_pmtu_head(u32 hash)
+{
+	return &quic_hashinfo.phash.hash[hash];
 }
 
 u32 quic_listen_sock_hash_size(void)
@@ -110,6 +116,7 @@ void quic_hash_tables_destroy(void)
 {
 	vfree(quic_hashinfo.shash.hash);
 	vfree(quic_hashinfo.lhash.hash);
+	vfree(quic_hashinfo.phash.hash);
 	vfree(quic_hashinfo.chash.hash);
 	vfree(quic_hashinfo.uhash.hash);
 }
@@ -168,6 +175,9 @@ int quic_hash_tables_init(void)
 		goto err;
 	size = min_t(unsigned long, limit, 16 * 1024UL);
 	err = quic_shash_table_init(&quic_hashinfo.lhash, size);
+	if (err)
+		goto err;
+	err = quic_shash_table_init(&quic_hashinfo.phash, size);
 	if (err)
 		goto err;
 	err = quic_shash_table_init(&quic_hashinfo.chash, size);

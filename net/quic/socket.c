@@ -15,6 +15,7 @@
 #include <net/tls.h>
 
 #include "socket.h"
+#include "multipath.h"
 
 static DEFINE_PER_CPU(int, quic_memory_per_cpu_fw_alloc);
 static unsigned long quic_memory_pressure;
@@ -138,7 +139,7 @@ bool quic_accept_sock_exists(struct sock *sk, struct sk_buff *skb)
 	 * No matching socket could exist in this case.
 	 */
 	if (QUIC_SKB_CB(skb)->time >
-	    quic_pnspace(sk, QUIC_CRYPTO_INITIAL)->time)
+	    quic_pnspace(sk, QUIC_CRYPTO_INITIAL, 0)->time)
 		return exist;
 
 	/* Look up accepted socket matching packet addresses and DCID. */
@@ -238,6 +239,91 @@ begin:
 	if (!sk && get_nulls_value(node) != hash)
 		goto begin;
 
+	if (sk && unlikely(!refcount_inc_not_zero(&sk->sk_refcnt)))
+		sk = NULL;
+	rcu_read_unlock();
+	return sk;
+}
+
+static bool quic_sock_match_pmtu(struct sock *sk, struct sock *usk,
+				 union quic_addr *sa, union quic_addr *da,
+				 u8 path)
+{
+	struct quic_path_group *paths = quic_paths(sk);
+	union quic_addr *path_sa, *path_da;
+	struct sock *pusk;
+	unsigned int seq;
+	bool match;
+
+	do {
+		seq = read_seqcount_begin(&paths->path_seq);
+		pusk = quic_path_usock(paths, path);
+		if (!pusk)
+			pusk = quic_path_usock(paths, 0);
+		path_sa = quic_path_saddr(paths, path);
+		path_da = quic_path_daddr(paths, path);
+		match = pusk == usk && quic_cmp_sk_addr(sk, path_sa, sa) &&
+			quic_cmp_sk_addr(sk, path_da, da);
+	} while (read_seqcount_retry(&paths->path_seq, seq));
+	return match;
+}
+
+void quic_pmtu_sock_update(struct quic_path_group *paths, u8 slot,
+			   struct sock *sk)
+{
+	struct quic_path *path = quic_path_slot(paths, slot);
+	struct quic_pmtu_entry *entry = path->pmtu_entry;
+	struct quic_shash_head *head;
+
+	if (!slot)
+		return;
+
+	if (sk) {
+		if (entry)
+			return;
+		entry = kmalloc_obj(*entry, GFP_ATOMIC);
+		if (!entry)
+			return;
+		entry->sk = sk;
+		entry->slot = slot;
+		entry->hash = quic_sock_hash(sock_net(sk), &path->saddr,
+					     &path->daddr);
+	} else if (!entry) {
+		return;
+	}
+
+	head = quic_pmtu_head(entry->hash);
+	spin_lock_bh(&head->lock);
+	if (sk)
+		hlist_nulls_add_head_rcu(&entry->node, &head->head);
+	else
+		hlist_nulls_del_rcu(&entry->node);
+	spin_unlock_bh(&head->lock);
+
+	path->pmtu_entry = sk ? entry : NULL;
+	if (!sk)
+		kfree_rcu(entry, rcu);
+}
+
+struct sock *quic_sock_lookup_pmtu(struct sk_buff *skb, union quic_addr *sa,
+				   union quic_addr *da, struct sock *usk,
+				   u8 *path)
+{
+	struct hlist_nulls_node *node;
+	struct quic_pmtu_entry *entry;
+	struct quic_shash_head *head;
+	struct sock *sk = NULL;
+
+	head = quic_pmtu_head(quic_sock_hash(sock_net(usk), sa, da));
+	rcu_read_lock();
+	hlist_nulls_for_each_entry_rcu(entry, node, &head->head, node) {
+		sk = entry->sk;
+		if (quic_sock_match_pmtu(sk, usk, sa, da, entry->slot)) {
+			*path = entry->slot;
+			break;
+		}
+		sk = NULL;
+	}
 	if (sk && unlikely(!refcount_inc_not_zero(&sk->sk_refcnt)))
 		sk = NULL;
 	rcu_read_unlock();
@@ -391,17 +477,21 @@ static void quic_write_space(struct sock *sk)
 }
 
 /* Apply QUIC transport parameters to subcomponents of the socket. */
-static void quic_sock_apply_transport_param(struct sock *sk,
-					    struct quic_transport_param *p)
+static int quic_sock_apply_transport_param(struct sock *sk,
+					   struct quic_transport_param *p)
 {
 	struct quic_conn_id_set *id_set =
 		p->remote ? quic_source(sk) : quic_dest(sk);
+	int err;
 
+	err = quic_path_set_param(quic_paths(sk), p);
+	if (err)
+		return err;
 	quic_inq_set_param(sk, p);
 	quic_outq_set_param(sk, p);
 	quic_conn_id_set_param(id_set, p);
-	quic_path_set_param(quic_paths(sk), p);
 	quic_stream_set_param(quic_streams(sk), p, quic_is_serv(sk));
+	return 0;
 }
 
 /* Fetch QUIC transport parameters from subcomponents of the socket. */
@@ -519,6 +609,7 @@ static void quic_sock_destruct(struct sock *sk)
 	/* Deferred ALPN free for RCU readers in quic_listen_sock_lookup(). */
 	quic_data_free(quic_alpn(sk));
 
+	kfree(rcu_access_pointer(quic_paths(sk)->mp));
 	quic_sk_destruct(sk);
 }
 
@@ -541,9 +632,10 @@ static int quic_init_sock(struct sock *sk)
 	quic_conn_id_set_init(quic_source(sk), true);
 	quic_conn_id_set_init(quic_dest(sk), false);
 	quic_path_init(quic_paths(sk));
-	quic_cong_init(quic_cong(sk));
+	quic_cong_init(quic_cong(sk, 0));
 
-	quic_sock_apply_transport_param(sk, p);
+	if (quic_sock_apply_transport_param(sk, p))
+		return -ENOMEM;
 
 	quic_outq_init(sk);
 	quic_inq_init(sk);
@@ -558,7 +650,7 @@ static int quic_init_sock(struct sock *sk)
 		space = kzalloc(sizeof(*space), GFP_KERNEL);
 		if (!space)
 			return -ENOMEM;
-		if (quic_pnspace_init(space)) {
+		if (quic_pnspace_init(space, GFP_KERNEL)) {
 			kfree(space);
 			return -ENOMEM;
 		}
@@ -580,7 +672,7 @@ static int quic_init_sock(struct sock *sk)
 static void quic_destroy_sock(struct sock *sk)
 {
 	struct quic_pnspace *space;
-	u8 i;
+	u8 i, slots;
 
 	quic_outq_free(sk);
 	quic_inq_free(sk);
@@ -588,15 +680,17 @@ static void quic_destroy_sock(struct sock *sk)
 	quic_packet_free(sk);
 
 	for (i = 0; i < QUIC_PNSPACE_MAX; i++) {
-		space = quic_pnspace(sk, i);
+		space = quic_pnspace(sk, i, 0);
 		if (!space)
 			continue;
 		quic_pnspace_free(space);
 		kfree(space);
 	}
+	quic_mp_free(sk);
 
-	quic_path_unbind(sk, quic_paths(sk), 0);
-	quic_path_unbind(sk, quic_paths(sk), 1);
+	slots = rcu_access_pointer(quic_paths(sk)->mp) ? QUIC_PATH_SLOTS : 2;
+	for (i = 0; i < slots; i++)
+		quic_path_unbind(sk, quic_paths(sk), i);
 
 	quic_conn_id_set_free(quic_source(sk));
 	quic_conn_id_set_free(quic_dest(sk));
@@ -692,16 +786,16 @@ static int quic_connect(struct sock *sk, struct sockaddr *addr, int addr_len)
 
 	/* Generate and add destination and source connection IDs. */
 	quic_conn_id_generate(&conn_id);
-	err = quic_conn_id_add(dest, &conn_id, 0, NULL, gfp);
+	err = quic_conn_id_add(dest, &conn_id, 0, 0, NULL, gfp);
 	if (err)
 		goto out;
 	/* Save original DCID for validating server's transport parameters. */
 	paths->orig_dcid = conn_id;
 	quic_conn_id_generate(&conn_id);
-	err = quic_conn_id_add(source, &conn_id, 0, sk, gfp);
+	err = quic_conn_id_add(source, &conn_id, 0, 0, sk, gfp);
 	if (err)
 		goto free;
-	active = quic_conn_id_active(dest);
+	active = quic_conn_id_active(dest, 0);
 
 	/* Install initial encryption keys for handshake. */
 	err = quic_crypto_set_cipher(crypto, TLS_CIPHER_AES_GCM_128);
@@ -906,7 +1000,8 @@ static int quic_msghdr_parse(struct sock *sk, struct msghdr *msg,
 		case QUIC_STREAM_INFO:
 			quic_copy_common(sinfo, sizeof(*sinfo), CMSG_DATA(cmsg),
 					 cmsg->cmsg_len - CMSG_LEN(0));
-			if (sinfo->stream_flags & ~QUIC_MSG_STREAM_FLAGS)
+			if (sinfo->stream_flags &
+			    ~(QUIC_MSG_STREAM_FLAGS | MSG_QUIC_STREAM_PATH))
 				return -EINVAL;
 			*has_sinfo = true;
 			break;
@@ -1228,12 +1323,15 @@ static int quic_sendmsg(struct sock *sk, struct msghdr *msg, size_t msg_len)
 	u32 flags = msg->msg_flags;
 	struct quic_frame *frame;
 	gfp_t gfp = GFP_KERNEL;
+	u8 level, slot;
 	long timeo;
-	u8 level;
 
 	lock_sock(sk);
 	err = quic_msghdr_parse(sk, msg, &hinfo, &sinfo, &has_hinfo,
 				&has_sinfo);
+	if (err)
+		goto err;
+	err = quic_mp_select_path(sk, &sinfo);
 	if (err)
 		goto err;
 
@@ -1283,7 +1381,8 @@ static int quic_sendmsg(struct sock *sk, struct msghdr *msg, size_t msg_len)
 			/* Set packet context (overhead, MSS, etc.) before
 			 * fragmentation.
 			 */
-			if (quic_packet_update(sk, level, !bytes)) {
+			slot = level ? 0 : quic_mp_ack_path(sk, 0);
+			if (quic_packet_update(sk, level, slot, !bytes)) {
 				if (!bytes) {
 					err = -ENETUNREACH;
 					goto err;
@@ -1313,6 +1412,7 @@ static int quic_sendmsg(struct sock *sk, struct msghdr *msg, size_t msg_len)
 			bytes += frame->bytes;
 			/* Pass the delay flag to outqueue. */
 			outq->force_delay = delay;
+			frame->path = slot;
 			/* Advance crypto offset. */
 			crypto->send_offset += frame->bytes;
 			quic_outq_ctrl_tail(sk, frame, delay, gfp);
@@ -1342,7 +1442,8 @@ static int quic_sendmsg(struct sock *sk, struct msghdr *msg, size_t msg_len)
 			if (err)
 				goto err;
 		}
-		if (quic_packet_update(sk, level, true)) {
+		slot = quic_mp_ack_path(sk, 0);
+		if (quic_packet_update(sk, level, slot, true)) {
 			err = -ENETUNREACH;
 			goto err;
 		}
@@ -1354,6 +1455,7 @@ static int quic_sendmsg(struct sock *sk, struct msghdr *msg, size_t msg_len)
 		}
 		bytes += frame->bytes;
 		outq->force_delay = delay;
+		frame->path = slot;
 		quic_outq_dgram_tail(sk, frame, delay);
 		goto out;
 	}
@@ -1369,6 +1471,7 @@ static int quic_sendmsg(struct sock *sk, struct msghdr *msg, size_t msg_len)
 	msginfo.stream = stream;
 	msginfo.msg = &msg->msg_iter;
 	msginfo.flags = sinfo.stream_flags;
+	msginfo.path_id = sinfo.path_id;
 	flags |= sinfo.stream_flags;
 
 	if (!msg_len) { /* Allow stream FIN without data. */
@@ -1398,9 +1501,17 @@ static int quic_sendmsg(struct sock *sk, struct msghdr *msg, size_t msg_len)
 					goto err;
 				goto out;
 			}
+			err = quic_mp_select_path(sk, &sinfo);
+			if (err) {
+				if (!bytes)
+					goto err;
+				goto out;
+			}
+			msginfo.path_id = sinfo.path_id;
 		}
 
-		if (quic_packet_update(sk, level, !bytes)) {
+		if (quic_packet_update(sk, level, quic_mp_slot(sinfo.path_id),
+				       !bytes)) {
 			if (!bytes) {
 				err = -ENETUNREACH;
 				goto err;
@@ -1656,7 +1767,7 @@ static void quic_sock_fetch_config(struct sock *sk, struct quic_config *config)
 {
 	struct quic_path_group *paths = quic_paths(sk);
 	struct quic_outqueue *outq = quic_outq(sk);
-	struct quic_cong *cong = quic_cong(sk);
+	struct quic_cong *cong = quic_cong(sk, 0);
 
 	config->receive_session_ticket = outq->receive_session_ticket;
 	config->validate_peer_address = outq->validate_peer_address;
@@ -1677,7 +1788,7 @@ static void quic_sock_apply_config(struct sock *sk, struct quic_config *config)
 {
 	struct quic_path_group *paths = quic_paths(sk);
 	struct quic_outqueue *outq = quic_outq(sk);
-	struct quic_cong *cong = quic_cong(sk);
+	struct quic_cong *cong = quic_cong(sk, 0);
 
 	outq->receive_session_ticket = config->receive_session_ticket;
 	outq->validate_peer_address = !!config->validate_peer_address;
@@ -1758,7 +1869,9 @@ static int quic_accept_sock_init(struct sock *nsk, struct sock *sk)
 	quic_sock_fetch_config(sk, &config);
 	quic_sock_apply_config(nsk, &config);
 	quic_sock_fetch_transport_param(sk, &param);
-	quic_sock_apply_transport_param(nsk, &param);
+	err = quic_sock_apply_transport_param(nsk, &param);
+	if (err)
+		return err;
 
 	/* Inherit the listen socket's UDP binding, avoiding a rebind that
 	 * would re-check the privileged port and UID at accept().
@@ -1795,10 +1908,10 @@ static int quic_accept_sock_setup(struct sock *sk,
 
 	/* Generate and add destination and source connection IDs. */
 	quic_conn_id_generate(&conn_id);
-	err = quic_conn_id_add(quic_source(sk), &conn_id, 0, sk, gfp);
+	err = quic_conn_id_add(quic_source(sk), &conn_id, 0, 0, sk, gfp);
 	if (err)
 		goto out;
-	err = quic_conn_id_add(quic_dest(sk), &req->scid, 0, NULL, gfp);
+	err = quic_conn_id_add(quic_dest(sk), &req->scid, 0, 0, NULL, gfp);
 	if (err)
 		goto out;
 
@@ -1895,7 +2008,7 @@ static struct sock *quic_accept(struct sock *sk, int flags, int *errp,
 	 * Used by quic_accept_sock_exists() to determine if a packet from
 	 * sk_backlog of listen socket predates this socket.
 	 */
-	quic_pnspace(sk, QUIC_CRYPTO_INITIAL)->time = quic_ktime_get_us();
+	quic_pnspace(sk, QUIC_CRYPTO_INITIAL, 0)->time = quic_ktime_get_us();
 	quic_request_sock_free(sk, req);
 out:
 	release_sock(sk);
@@ -2026,6 +2139,11 @@ static int quic_sock_set_connection_id(struct sock *sk, void *kopt, u32 len)
 
 	quic_copy_common(&info, sizeof(info), kopt, len);
 
+	if (!quic_paths(sk)->multipath_enabled)
+		info.path_id = 0;
+	if (!quic_mp_cid_allowed(sk, info.path_id))
+		return -EINVAL;
+
 	if (info.dest) {
 		id_set = quic_dest(sk);
 		/* The alternative connection ID is reserved for the migration
@@ -2033,22 +2151,24 @@ static int quic_sock_set_connection_id(struct sock *sk, void *kopt, u32 len)
 		 * active, no modifications should be made to the destination
 		 * connection ID set until then.
 		 */
-		if (id_set->alt)
+		if (!info.path_id && id_set->alt)
 			return -EAGAIN;
 	}
 
+	active = quic_conn_id_active(id_set, info.path_id);
+	if (!active)
+		return -EINVAL;
 	if (info.prior_to) {
 		/* Retire connection IDs up to (but not including) prior_to. */
 		number = info.prior_to;
-		last = quic_conn_id_last_number(id_set);
-		first = quic_conn_id_first_number(id_set);
+		last = quic_conn_id_last_number(id_set, info.path_id);
+		first = quic_conn_id_first_number(id_set, info.path_id);
 		if (number > last || number <= first ||
 		    number - first > id_set->max_count ||
 		    number + id_set->max_count > U32_MAX)
 			return -EINVAL;
 	}
 
-	active = quic_conn_id_active(id_set);
 	if (info.active) { /* Change active connection ID. */
 		/* Ensure the new active ID is not below the current one.
 		 * Allowing equal permits idempotent retry after a
@@ -2061,7 +2181,7 @@ static int quic_sock_set_connection_id(struct sock *sk, void *kopt, u32 len)
 		 */
 		if (info.prior_to && info.active < info.prior_to)
 			return -EINVAL;
-		active = quic_conn_id_find(id_set, info.active);
+		active = quic_conn_id_find(id_set, info.path_id, info.active);
 		if (!active || quic_conn_id_dead(active))
 			return -EINVAL;
 		quic_conn_id_set_active(id_set, active);
@@ -2072,11 +2192,12 @@ static int quic_sock_set_connection_id(struct sock *sk, void *kopt, u32 len)
 
 	/* Retire source conn IDs via NEW_CONNECTION_ID frames. */
 	if (!info.dest)
-		return quic_outq_transmit_new_conn_id(sk, number, 0, false,
-						      gfp);
+		return quic_outq_transmit_new_conn_id(sk, info.path_id,
+						      number, 0, false, gfp);
 
 	/* Retire destination conn IDs via RETIRE_CONNECTION_ID frames. */
-	return quic_outq_transmit_retire_conn_id(sk, number, 0, false, gfp);
+	return quic_outq_transmit_retire_conn_id(sk, info.path_id,
+						 number, 0, false, gfp);
 }
 
 static int quic_sock_set_connection_close(struct sock *sk, void *kopt, u32 len)
@@ -2122,7 +2243,7 @@ static int quic_sock_connection_migrate(struct sock *sk, struct sockaddr *addr,
 		return -EPIPE;
 	if (quic_cmp_sk_addr(sk, quic_path_saddr(paths, 0), &a))
 		return -EINVAL;
-	if (paths->disable_saddr_alt)
+	if (paths->disable_saddr_alt || paths->path[0].abandoned)
 		return -EINVAL;
 
 	if (quic_is_establishing(sk)) {
@@ -2148,7 +2269,9 @@ static int quic_sock_connection_migrate(struct sock *sk, struct sockaddr *addr,
 	quic_path_set_saddr(paths, 1, &a);
 	err = quic_path_bind(sk, paths, 1);
 	if (err) {
+		quic_path_seq_begin(paths);
 		memset(quic_path_saddr(paths, 1), 0, sizeof(a));
+		quic_path_seq_end(paths);
 		return err;
 	}
 	/* Set path 1 destination addr same as path 0 and configure routing. */
@@ -2271,6 +2394,12 @@ static int quic_param_check_and_copy(struct quic_transport_param *p,
 		param->grease_quic_bit = p->grease_quic_bit;
 	if (p->stateless_reset)
 		param->stateless_reset = p->stateless_reset;
+	if (p->initial_max_path_id_set) {
+		if (!p->remote && p->initial_max_path_id >= QUIC_MP_MAX_PATHS)
+			return -EINVAL;
+		param->initial_max_path_id = p->initial_max_path_id;
+		param->initial_max_path_id_set = 1;
+	}
 
 	return 0;
 }
@@ -2298,8 +2427,7 @@ static int quic_sock_set_transport_param(struct sock *sk, void *kopt, u32 len)
 	if (err)
 		return err;
 
-	quic_sock_apply_transport_param(sk, &param);
-	return 0;
+	return quic_sock_apply_transport_param(sk, &param);
 }
 
 /* Validate and copy configs. */
@@ -2453,11 +2581,23 @@ static int quic_sock_set_transport_params_ext(struct sock *sk, u8 *p, u32 len)
 			errcode = QUIC_TRANSPORT_ERROR_VERSION_NEGOTIATION;
 		else if (err == -EACCES)
 			errcode = QUIC_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
-		quic_outq_transmit_close(sk, 0, errcode);
+		quic_outq_transmit_close(sk, 0, errcode, GFP_KERNEL);
 		return err;
 	}
 
-	quic_sock_apply_transport_param(sk, &param);
+	if (param.initial_max_path_id_set &&
+	    (!quic_packet(sk)->dcid.len || !quic_packet(sk)->scid.len)) {
+		quic_outq_transmit_close(sk, 0,
+					 QUIC_TRANSPORT_ERROR_PROTOCOL_VIOLATION,
+					 GFP_KERNEL);
+		return -EINVAL;
+	}
+
+	err = quic_sock_apply_transport_param(sk, &param);
+	if (err)
+		return err;
+	if (!quic_paths(sk)->multipath_enabled)
+		quic_outq_mp_purge(sk);
 	return 0;
 }
 
@@ -2472,8 +2612,8 @@ static int quic_sock_set_crypto_secret(struct sock *sk, void *kopt, u32 len)
 	struct sk_buff_head tmpq;
 	struct quic_frame *pos;
 	gfp_t gfp = GFP_KERNEL;
+	union quic_addr addr;
 	struct sk_buff *skb;
-	union quic_addr *a;
 	bool cork = false;
 	int err;
 
@@ -2592,16 +2732,13 @@ done:
 		/* If the local address for new path is different from the
 		 * current one, bind to the new address.
 		 */
-		a = quic_path_saddr(paths, 1);
-		a->v4.sin_port = quic_path_saddr(paths, 0)->v4.sin_port;
-		if (!quic_cmp_sk_addr(sk, quic_path_saddr(paths, 0), a)) {
-			a->v4.sin_port = 0;
-			if (quic_path_bind(sk, paths, 1)) {
-				/* Ignore preferred address. */
-				paths->pref_addr = 0;
-				goto out;
-			}
-		}
+		addr = *quic_path_saddr(paths, 1);
+		addr.v4.sin_port = quic_path_saddr(paths, 0)->v4.sin_port;
+		if (!quic_cmp_sk_addr(sk, quic_path_saddr(paths, 0), &addr))
+			addr.v4.sin_port = 0;
+		quic_path_set_saddr(paths, 1, &addr);
+		if (!addr.v4.sin_port && quic_path_bind(sk, paths, 1))
+			paths->pref_addr = 0; /* Ignore preferred address. */
 		goto out;
 	}
 
@@ -2627,8 +2764,12 @@ done:
 		goto err;
 out:
 	quic_crypto_discard(quic_crypto(sk, QUIC_CRYPTO_EARLY));
+	/* Issue path CIDs only after the final transport parameters. */
+	err = quic_mp_init_conn_ids(sk, gfp);
+	if (err)
+		goto err;
 	/* Send NEW_CONNECTION_ID frames to reach maximum connection IDs. */
-	err = quic_outq_transmit_new_conn_id(sk, 0, 0, cork, gfp);
+	err = quic_outq_transmit_new_conn_id(sk, 0, 0, 0, cork, gfp);
 	if (err)
 		goto err;
 	/* Enter established state, and start PLPMTUD timer. */
@@ -2639,7 +2780,7 @@ out:
 		quic_outq_update_loss_timer(sk);
 	return 0;
 err:
-	quic_outq_transmit_close(sk, 0, QUIC_TRANSPORT_ERROR_INTERNAL);
+	quic_outq_transmit_close(sk, 0, QUIC_TRANSPORT_ERROR_INTERNAL, GFP_KERNEL);
 	return err;
 }
 
@@ -2715,6 +2856,9 @@ int quic_do_setsockopt(struct sock *sk, int optname, sockptr_t optval,
 		retval = quic_sock_set_crypto_secret(sk, kopt, optlen);
 		if (kopt)
 			memzero_explicit(kopt, optlen);
+		break;
+	case QUIC_SOCKOPT_PATH:
+		retval = quic_mp_set_path(sk, kopt, optlen);
 		break;
 	default:
 		retval = -ENOPROTOOPT;
@@ -2808,15 +2952,22 @@ static int quic_sock_get_connection_id(struct sock *sk, u32 len,
 	if (copy_from_sockptr(&info, optval, len))
 		return -EFAULT;
 
+	if (!quic_paths(sk)->multipath_enabled)
+		info.path_id = 0;
+	if (!quic_mp_cid_allowed(sk, info.path_id))
+		return -EINVAL;
+
 	id_set = info.dest ? quic_dest(sk) : quic_source(sk);
-	active = quic_conn_id_active(id_set);
+	active = quic_conn_id_active(id_set, info.path_id);
+	if (!active)
+		return -EINVAL;
 	info.active = quic_conn_id_number(active);
 	/* Use prior_to to indicate the smallest issued connection ID number.
 	 * Combined with the active_connection_id_limit (from the peer’s
 	 * transport parameters), this allows userspace to infer the full set
 	 * of valid connection IDs.
 	 */
-	info.prior_to = quic_conn_id_first_number(id_set);
+	info.prior_to = quic_conn_id_first_number(id_set, info.path_id);
 
 	if (copy_to_sockptr(optlen, &len, sizeof(len)) ||
 	    copy_to_sockptr(optval, &info, len))
@@ -3063,6 +3214,9 @@ int quic_do_getsockopt(struct sock *sk, int optname, sockptr_t optval,
 	case QUIC_SOCKOPT_TRANSPORT_PARAM_EXT:
 		retval = quic_sock_get_transport_params_ext(sk, len, optval,
 							    optlen);
+		break;
+	case QUIC_SOCKOPT_PATH:
+		retval = quic_mp_get_path(sk, len, optval, optlen);
 		break;
 	default:
 		retval = -ENOPROTOOPT;

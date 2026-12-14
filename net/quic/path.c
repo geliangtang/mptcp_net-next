@@ -154,20 +154,22 @@ static struct quic_udp_sock *quic_udp_sock_lookup(struct sock *sk,
 	return NULL;
 }
 
-static void quic_path_set_udp_sk(struct quic_path *path,
+static void quic_path_set_udp_sk(struct quic_path_group *paths, u8 slot,
 				 struct quic_udp_sock *us)
 {
-	if (path->udp_sk)
-		quic_udp_sock_put(path->udp_sk);
+	struct quic_path *path = quic_path_slot(paths, slot);
+	struct quic_udp_sock *old = path->udp_sk;
 
+	quic_path_seq_begin(paths);
 	path->udp_sk = us;
-	if (!us) {
-		path->usk = NULL;
+	path->usk = us ? us->sk : NULL;
+	if (us)
+		path->uaddr = us->addr;
+	else
 		memset(&path->uaddr, 0, sizeof(path->uaddr));
-		return;
-	}
-	path->usk = us->sk;
-	memcpy(&path->uaddr, &us->addr, sizeof(us->addr));
+	quic_path_seq_end(paths);
+	if (old)
+		quic_udp_sock_put(old);
 }
 
 /* Binds a QUIC path to a local port and sets up a UDP socket. */
@@ -178,6 +180,7 @@ int quic_path_bind(struct sock *sk, struct quic_path_group *paths, u8 path)
 	struct net *net = sock_net(sk);
 	struct quic_uhash_head *head;
 	struct quic_udp_sock *us;
+	union quic_addr addr;
 	u16 port;
 
 	port = ntohs(a->v4.sin_port);
@@ -211,7 +214,7 @@ int quic_path_bind(struct sock *sk, struct quic_path_group *paths, u8 path)
 			}
 		}
 		mutex_unlock(&head->lock);
-		quic_path_set_udp_sk(&paths->path[path], us);
+		quic_path_set_udp_sk(paths, path, us);
 		return 0;
 	}
 
@@ -239,10 +242,10 @@ int quic_path_bind(struct sock *sk, struct quic_path_group *paths, u8 path)
 			cond_resched();
 			continue;
 		}
-		a->v4.sin_port = htons(port);
-		us = quic_udp_sock_create(sk, a);
+		addr = *a;
+		addr.v4.sin_port = htons(port);
+		us = quic_udp_sock_create(sk, &addr);
 		if (IS_ERR(us)) {
-			a->v4.sin_port = 0;
 			mutex_unlock(&head->lock);
 			if (PTR_ERR(us) == -EADDRINUSE) {
 				cond_resched();
@@ -252,8 +255,8 @@ int quic_path_bind(struct sock *sk, struct quic_path_group *paths, u8 path)
 		}
 		mutex_unlock(&head->lock);
 
-		quic_path_set_udp_sk(&paths->path[path], us);
-		__sk_dst_reset(sk);
+		quic_path_set_saddr(paths, path, &addr);
+		quic_path_set_udp_sk(paths, path, us);
 		return 0;
 	} while (--remaining > 0);
 
@@ -270,7 +273,7 @@ void quic_path_share_usock(struct quic_path_group *npaths,
 
 	if (WARN_ON_ONCE(!us || !quic_udp_sock_get(us)))
 		return;
-	quic_path_set_udp_sk(&npaths->path[0], us);
+	quic_path_set_udp_sk(npaths, 0, us);
 }
 
 /* Swaps the active and alternate QUIC paths.
@@ -285,18 +288,20 @@ void quic_path_share_usock(struct quic_path_group *npaths,
 void quic_path_swap(struct quic_path_group *paths)
 {
 	struct quic_path path = paths->path[0];
+	bool swap;
 
 	paths->alt_probes = 0;
 	paths->alt_state = QUIC_PATH_ALT_SWAPPED;
+	quic_pmtu_sock_update(paths, 1, NULL);
+	paths->route_mtu = 0;
+	swap = !!paths->path[1].udp_sk;
 
 	/* Protect path[0] modifications with seqcount for RCU readers in
 	 * quic_sock_lookup(). The seqcount allows readers to detect torn reads
 	 * during the non-atomic structure assignment.
 	 */
-	local_bh_disable();
-	preempt_disable_nested();
-	write_seqcount_begin(&paths->path_seq);
-	if (paths->path[1].udp_sk) {
+	quic_path_seq_begin(paths);
+	if (swap) {
 		paths->path[0] = paths->path[1];
 		paths->path[1] = path;
 		goto out;
@@ -305,9 +310,15 @@ void quic_path_swap(struct quic_path_group *paths)
 	paths->path[0].daddr = paths->path[1].daddr;
 	paths->path[1].daddr = path.daddr;
 out:
-	write_seqcount_end(&paths->path_seq);
-	preempt_enable_nested();
-	local_bh_enable();
+	quic_path_seq_end(paths);
+	if (!swap) {
+		dst_release(paths->path[0].dst);
+		paths->path[0].dst = NULL;
+		dst_release(paths->path[1].dst);
+		paths->path[1].dst = NULL;
+		paths->path[0].pmtu = 0;
+		paths->path[1].pmtu = 0;
+	}
 }
 
 /* Frees resources associated with a QUIC path.
@@ -317,13 +328,21 @@ out:
  */
 void quic_path_unbind(struct sock *sk, struct quic_path_group *paths, u8 path)
 {
-	paths->alt_probes = 0;
-	paths->alt_state = QUIC_PATH_ALT_NONE;
+	if (path <= 1) {
+		paths->alt_probes = 0;
+		paths->alt_state = QUIC_PATH_ALT_NONE;
+	}
 
-	quic_path_set_udp_sk(&paths->path[path], NULL);
+	quic_pmtu_sock_update(paths, path, NULL);
+	quic_path_set_udp_sk(paths, path, NULL);
+	dst_release(quic_path_slot(paths, path)->dst);
+	quic_path_slot(paths, path)->dst = NULL;
+	quic_path_slot(paths, path)->pmtu = 0;
 
+	quic_path_seq_begin(paths);
 	memset(quic_path_daddr(paths, path), 0, sizeof(union quic_addr));
 	memset(quic_path_saddr(paths, path), 0, sizeof(union quic_addr));
+	quic_path_seq_end(paths);
 }
 
 /* Detects and records a potential alternate path.
@@ -352,14 +371,18 @@ bool quic_path_detect_alt(struct quic_path_group *paths, union quic_addr *sa,
 	    (remote && paths->disable_daddr_alt))
 		return false;
 
-	if (!quic_path_saddr(paths, 1)->v4.sin_port)
+	if (!quic_path_saddr(paths, 1)->v4.sin_port) {
 		quic_path_set_saddr(paths, 1, sa);
+		paths->path[1].pmtu = 0;
+	}
 
 	if (!quic_cmp_sk_addr(sk, quic_path_saddr(paths, 1), sa))
 		return false;
 
-	if (!quic_path_daddr(paths, 1)->v4.sin_port)
+	if (!quic_path_daddr(paths, 1)->v4.sin_port) {
 		quic_path_set_daddr(paths, 1, da);
+		paths->path[1].pmtu = 0;
+	}
 
 	return quic_cmp_sk_addr(sk, quic_path_daddr(paths, 1), da);
 }
@@ -369,19 +392,46 @@ void quic_path_get_param(struct quic_path_group *paths,
 {
 	if (p->remote) {
 		p->disable_active_migration = paths->disable_saddr_alt;
-		return;
+		p->initial_max_path_id = paths->remote_max_path_id;
+		p->initial_max_path_id_set = paths->remote_mp_enabled;
+	} else {
+		p->disable_active_migration = paths->disable_daddr_alt;
+		p->initial_max_path_id = paths->local_max_path_id;
+		p->initial_max_path_id_set = paths->local_mp_enabled;
 	}
-	p->disable_active_migration = paths->disable_daddr_alt;
 }
 
-void quic_path_set_param(struct quic_path_group *paths,
-			 struct quic_transport_param *p)
+int quic_path_set_param(struct quic_path_group *paths,
+			struct quic_transport_param *p)
 {
+	bool enable = p->initial_max_path_id_set &&
+		      (p->remote ? paths->local_mp_enabled :
+				   paths->remote_mp_enabled);
+	struct quic_mp_paths *mp;
+
+	/* Commit neither half of the negotiation on allocation failure. */
+	if (enable && !rcu_access_pointer(paths->mp)) {
+		mp = kzalloc_obj(*mp, GFP_KERNEL);
+		if (!mp)
+			return -ENOMEM;
+		rcu_assign_pointer(paths->mp, mp);
+	}
+
 	if (p->remote) {
 		paths->disable_saddr_alt = !!p->disable_active_migration;
-		return;
+		paths->remote_max_path_id = p->initial_max_path_id;
+		paths->remote_initial_max_path_id = p->initial_max_path_id;
+		paths->remote_mp_enabled = p->initial_max_path_id_set;
+	} else {
+		paths->disable_daddr_alt = !!p->disable_active_migration;
+		paths->local_max_path_id = min_t(u32, p->initial_max_path_id,
+						 QUIC_MP_MAX_PATHS - 1);
+		paths->local_mp_enabled = p->initial_max_path_id_set;
 	}
-	paths->disable_daddr_alt = !!p->disable_active_migration;
+	paths->multipath_enabled = enable;
+	paths->max_path_id = enable ? min(paths->local_max_path_id,
+					  paths->remote_max_path_id) : 0;
+	return 0;
 }
 
 /* State Machine defined in rfc8899#section-5.2 */

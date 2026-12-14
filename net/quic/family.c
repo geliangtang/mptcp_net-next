@@ -60,13 +60,20 @@ static void quic_v6_udp_conf_init(struct sock *sk, struct udp_port_cfg *conf,
 }
 
 static int quic_v4_flow_route(struct sock *sk, union quic_addr *da,
-			      union quic_addr *sa, struct flowi *fl)
+			      union quic_addr *sa, struct flowi *fl,
+			      struct dst_entry **dstp, u32 *cookiep)
 {
 	struct flowi4 *fl4;
 	struct rtable *rt;
 
-	if (__sk_dst_check(sk, 0))
+	if (dstp) {
+		if (*dstp && dst_check(*dstp, 0))
+			return 1;
+		dst_release(*dstp);
+		*dstp = NULL;
+	} else if (__sk_dst_check(sk, 0)) {
 		return 1;
+	}
 
 	memset(fl, 0x00, sizeof(*fl));
 	fl4 = &fl->u.ip4;
@@ -96,20 +103,30 @@ static int quic_v4_flow_route(struct sock *sk, union quic_addr *da,
 		sa->v4.sin_family = AF_INET;
 		sa->v4.sin_addr.s_addr = fl4->saddr;
 	}
-	sk_setup_caps(sk, &rt->dst);
+	if (dstp)
+		*dstp = &rt->dst;
+	else
+		sk_setup_caps(sk, &rt->dst);
 	return 0;
 }
 
 static int quic_v6_flow_route(struct sock *sk, union quic_addr *da,
-			      union quic_addr *sa, struct flowi *fl)
+			      union quic_addr *sa, struct flowi *fl,
+			      struct dst_entry **dstp, u32 *cookiep)
 {
 	struct ipv6_pinfo *np = inet6_sk(sk);
 	struct ip6_flowlabel *flowlabel;
 	struct dst_entry *dst;
 	struct flowi6 *fl6;
 
-	if (__sk_dst_check(sk, np->dst_cookie))
+	if (dstp) {
+		if (*dstp && dst_check(*dstp, *cookiep))
+			return 1;
+		dst_release(*dstp);
+		*dstp = NULL;
+	} else if (__sk_dst_check(sk, np->dst_cookie)) {
 		return 1;
+	}
 
 	memset(fl, 0x00, sizeof(*fl));
 	fl6 = &fl->u.ip6;
@@ -153,17 +170,21 @@ static int quic_v6_flow_route(struct sock *sk, union quic_addr *da,
 			rcu_read_unlock();
 		}
 	}
-	ip6_dst_store(sk, dst, false, false);
+	if (dstp) {
+		*cookiep = rt6_get_cookie(dst_rt6_info(dst));
+		*dstp = dst;
+	} else {
+		ip6_dst_store(sk, dst, false, false);
+	}
 	return 0;
 }
 
 static void quic_v4_lower_xmit(struct sock *sk, struct sk_buff *skb,
-			       struct flowi *fl)
+			       struct flowi *fl, struct dst_entry *dst)
 {
 	struct quic_skb_cb *cb = QUIC_SKB_CB(skb);
 	struct flowi4 *fl4 = &fl->u.ip4;
 	u8 tos = inet_sk(sk)->tos;
-	struct dst_entry *dst;
 	__be16 df = 0;
 	int ttl;
 
@@ -171,16 +192,10 @@ static void quic_v4_lower_xmit(struct sock *sk, struct sk_buff *skb,
 		 __func__, skb, skb->len, cb->number, &fl4->saddr,
 		 ntohs(fl4->fl4_sport), &fl4->daddr, ntohs(fl4->fl4_dport));
 
-	dst = sk_dst_get(sk);
-	if (!dst) {
-		kfree_skb(skb);
-		return;
-	}
 	if (ip_dont_fragment(sk, dst) && !skb->ignore_df)
 		df = htons(IP_DF);
 
-	if (cb->ecn)
-		tos = (tos & ~INET_ECN_MASK) | cb->ecn;
+	tos = (tos & ~INET_ECN_MASK) | cb->ecn;
 	ttl = READ_ONCE(inet_sk(sk)->uc_ttl);
 	if (ttl < 0)
 		ttl = ip4_dst_hoplimit(dst);
@@ -196,12 +211,11 @@ static void quic_v4_lower_xmit(struct sock *sk, struct sk_buff *skb,
 }
 
 static void quic_v6_lower_xmit(struct sock *sk, struct sk_buff *skb,
-			       struct flowi *fl)
+			       struct flowi *fl, struct dst_entry *dst)
 {
 	struct quic_skb_cb *cb = QUIC_SKB_CB(skb);
 	struct flowi6 *fl6 = &fl->u.ip6;
 	u8 tc = inet6_sk(sk)->tclass;
-	struct dst_entry *dst;
 	__be32 label;
 	int ttl;
 
@@ -209,14 +223,7 @@ static void quic_v6_lower_xmit(struct sock *sk, struct sk_buff *skb,
 		 __func__, skb, skb->len, cb->number, &fl6->saddr,
 		 ntohs(fl6->fl6_sport), &fl6->daddr, ntohs(fl6->fl6_dport));
 
-	dst = sk_dst_get(sk);
-	if (!dst) {
-		kfree_skb(skb);
-		return;
-	}
-
-	if (cb->ecn)
-		tc = (tc & ~INET_ECN_MASK) | cb->ecn;
+	tc = (tc & ~INET_ECN_MASK) | cb->ecn;
 	ttl = ip6_sk_dst_hoplimit(inet6_sk(sk), fl6, dst);
 	label = ip6_make_flowlabel(sock_net(sk), skb, fl6->flowlabel, true,
 				   fl6);
@@ -639,7 +646,7 @@ void quic_udp_conf_init(struct sock *sk, struct udp_port_cfg *conf,
 }
 
 int quic_flow_route(struct sock *sk, union quic_addr *da, union quic_addr *sa,
-		    struct flowi *fl)
+		    struct flowi *fl, struct dst_entry **dstp, u32 *cookiep)
 {
 	/* Exempt only an IPv6 wildcard source: its dual-stack tunnel socket
 	 * can reach either family. An IPv4 wildcard stays tied to its AF_INET
@@ -649,16 +656,22 @@ int quic_flow_route(struct sock *sk, union quic_addr *da, union quic_addr *sa,
 	    !(sa->sa.sa_family == AF_INET6 && quic_v6_is_any_addr(sa)))
 		return -EINVAL;
 
-	return quic_af_ipv4(da) ? quic_v4_flow_route(sk, da, sa, fl) :
-				  quic_v6_flow_route(sk, da, sa, fl);
+	return quic_af_ipv4(da) ? quic_v4_flow_route(sk, da, sa, fl, dstp,
+						     cookiep) :
+				  quic_v6_flow_route(sk, da, sa, fl, dstp,
+						     cookiep);
 }
 
 void quic_lower_xmit(struct sock *sk, struct sk_buff *skb, union quic_addr *da,
-		     struct flowi *fl)
+		     struct flowi *fl, struct dst_entry *dst)
 {
+	if (!dst) {
+		kfree_skb(skb);
+		return;
+	}
 	local_bh_disable();
-	quic_af_ipv4(da) ? quic_v4_lower_xmit(sk, skb, fl) :
-			   quic_v6_lower_xmit(sk, skb, fl);
+	quic_af_ipv4(da) ? quic_v4_lower_xmit(sk, skb, fl, dst) :
+			   quic_v6_lower_xmit(sk, skb, fl, dst);
 	local_bh_enable();
 }
 

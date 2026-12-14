@@ -85,6 +85,14 @@ struct quic_request_sock {
 	u32			blen;
 };
 
+struct quic_pmtu_entry {
+	struct hlist_nulls_node	node;
+	struct rcu_head		rcu;
+	struct sock		*sk;
+	u32 hash;
+	u8 slot;
+};
+
 struct quic_sock {
 	struct inet_sock		inet;
 	struct list_head		reqs;
@@ -168,14 +176,31 @@ static inline bool quic_is_serv(const struct sock *sk)
 	return !!sk->sk_max_ack_backlog;
 }
 
-static inline struct quic_cong *quic_cong(const struct sock *sk)
+static inline struct quic_cong *quic_cong(const struct sock *sk, u32 path_id)
 {
-	return &quic_sk(sk)->cong;
+	struct quic_sock *qs = quic_sk(sk);
+	struct quic_mp_paths *mp;
+
+	if (!path_id)
+		return &qs->cong;
+	mp = quic_path_mp(&qs->paths);
+	if (!mp || !mp->cong[path_id - 1])
+		return &qs->cong;
+	return mp->cong[path_id - 1];
 }
 
-static inline struct quic_pnspace *quic_pnspace(const struct sock *sk, u8 level)
+static inline struct quic_pnspace *quic_pnspace(const struct sock *sk, u8 level,
+						u32 path_id)
 {
-	return quic_sk(sk)->space[level % QUIC_CRYPTO_EARLY];
+	struct quic_sock *qs = quic_sk(sk);
+	struct quic_mp_paths *mp;
+
+	/* 0-RTT and 1-RTT share the application packet number space. */
+	level %= QUIC_CRYPTO_EARLY;
+	if (!path_id || level != QUIC_CRYPTO_APP)
+		return qs->space[level];
+	mp = quic_path_mp(&qs->paths);
+	return mp ? mp->space[path_id - 1] : NULL;
 }
 
 static inline struct quic_crypto *quic_crypto(const struct sock *sk, u8 level)
@@ -257,6 +282,9 @@ struct sock *quic_listen_sock_lookup(struct sk_buff *skb, union quic_addr *sa,
 struct sock *quic_sock_lookup(struct sk_buff *skb, union quic_addr *sa,
 			      union quic_addr *da, struct sock *usk,
 			      struct quic_conn_id *dcid);
+struct sock *quic_sock_lookup_pmtu(struct sk_buff *skb, union quic_addr *sa,
+				   union quic_addr *da, struct sock *usk,
+				   u8 *path);
 
 bool quic_listen_sock_switch(struct sk_buff *skb, struct quic_data *alpns);
 bool quic_accept_sock_exists(struct sock *sk, struct sk_buff *skb);

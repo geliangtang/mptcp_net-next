@@ -20,6 +20,7 @@
 
 #define QUIC_CONN_ID_MAX_LEN	20
 #define QUIC_CONN_ID_DEF_LEN	8
+#define QUIC_MP_MAX_PATHS	8
 
 #define QUIC_PN_MAX_LEN		4 /* For encoded packet number */
 #define QUIC_PN_BITS		62
@@ -29,6 +30,17 @@
 #define QUIC_VARINT_2BYTE_MAX		0x3fffULL
 #define QUIC_VARINT_4BYTE_MAX		0x3fffffffULL
 #define QUIC_VARINT_8BYTE_MAX		0x3fffffffffffffffULL
+
+/* Slot 1 is reserved for migration on path 0. */
+static inline u8 quic_mp_slot(u32 path_id)
+{
+	return path_id ? path_id + 1 : 0;
+}
+
+static inline u32 quic_mp_path_id(u8 path_slot)
+{
+	return path_slot > 1 ? path_slot - 1 : 0;
+}
 
 struct quic_conn_id {
 	u8 data[QUIC_CONN_ID_MAX_LEN];
@@ -60,8 +72,9 @@ struct quic_skb_cb {
 	u16 length;  /* Payload length + packet number length */
 
 	u16 number_offset; /* Offset of packet number field */
-	u8 number_len;     /* Length of the packet number field */
-	u8 level; /* Encryption level: Initial, Handshake, App, or Early */
+	u8 number_len:3;   /* Length of the packet number field */
+	u8 level:2;  /* Encryption level: Initial, Handshake, App, or Early */
+	u8 path_id:3;
 
 	u16 errcode;     /* Error code on packet processing failure */
 	u16 errframe;    /* Frame type causing packet processing failure */
@@ -70,9 +83,9 @@ struct quic_skb_cb {
 	u8 key_phase:1;  /* Key phase used (0 or 1) */
 	u8 backlog:1;    /* Queued for process-context (sleepable) handling */
 	u8 resume:1;     /* Crypto already processed (encrypted or decrypted) */
-	u8 path:1;       /* Packet arrived from a new or migrating path */
 	u8 sync:1;       /* Force synchronous crypto (process context only) */
 	u8 ecn:2;        /* ECN marking used on TX */
+	u8 path;         /* QUIC path slot, or migration alternate slot */
 };
 
 #define QUIC_SKB_CB(skb)	((struct quic_skb_cb *)&((skb)->cb[0]))
@@ -184,6 +197,7 @@ static inline u64 quic_ktime_get_us(void)
 
 u32 quic_sock_hash(struct net *net, union quic_addr *s, union quic_addr *d);
 struct quic_shash_head *quic_sock_head(u32 hash);
+struct quic_shash_head *quic_pmtu_head(u32 hash);
 u32 quic_sock_hash_size(void);
 
 u32 quic_listen_sock_hash(struct net *net, u16 port);

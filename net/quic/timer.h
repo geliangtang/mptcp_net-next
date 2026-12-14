@@ -40,6 +40,7 @@ void quic_timer_free(struct sock *sk);
 
 void quic_timer_loss_handler(struct sock *sk);
 void quic_timer_pace_handler(struct sock *sk);
+void quic_timer_reset_path(struct sock *sk);
 void quic_timer_path_handler(struct sock *sk);
 void quic_timer_sack_handler(struct sock *sk);
 void quic_timer_pmtu_handler(struct sock *sk);
