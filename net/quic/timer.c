@@ -197,12 +197,18 @@ void quic_timer_stop(struct sock *sk, u8 type)
 			sock_put(sk);
 		return;
 	}
+#ifndef LINUX_KERNEL_NO_bb663f0f3c39
 	if (timer_delete(quic_timer(sk, type)))
+#else
+	if (del_timer(quic_timer(sk, type)))
+#endif
 		sock_put(sk);
 }
 
 void quic_timer_init(struct sock *sk)
 {
+	struct hrtimer *hr;
+
 	timer_setup(quic_timer(sk, QUIC_TIMER_LOSS), quic_timer_loss_timeout,
 		    0);
 	timer_setup(quic_timer(sk, QUIC_TIMER_SACK), quic_timer_sack_timeout,
@@ -211,11 +217,18 @@ void quic_timer_init(struct sock *sk)
 		    0);
 	timer_setup(quic_timer(sk, QUIC_TIMER_PMTU), quic_timer_pmtu_timeout,
 		    0);
+
+	hr = quic_timer(sk, QUIC_TIMER_PACE);
 	/* Use hrtimer for pace timer, ensuring precise control over send
 	 * timing.
 	 */
-	hrtimer_setup(quic_timer(sk, QUIC_TIMER_PACE), quic_timer_pace_timeout,
-		      CLOCK_MONOTONIC, HRTIMER_MODE_ABS_PINNED_SOFT);
+#ifndef LINUX_KERNEL_NO_908a1d775422
+	hrtimer_setup(hr, quic_timer_pace_timeout, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS_PINNED_SOFT);
+#else
+	hrtimer_init(hr, CLOCK_MONOTONIC, HRTIMER_MODE_ABS_PINNED_SOFT);
+	hr->function = quic_timer_pace_timeout;
+#endif
 }
 
 void quic_timer_free(struct sock *sk)

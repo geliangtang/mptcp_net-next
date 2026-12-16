@@ -28,6 +28,7 @@ int quic_pnspace_init(struct quic_pnspace *space)
 	space->base_pn = -1;
 	return 0;
 }
+EXPORT_SYMBOL_GPL(quic_pnspace_init);
 
 void quic_pnspace_free(struct quic_pnspace *space)
 {
@@ -35,6 +36,7 @@ void quic_pnspace_free(struct quic_pnspace *space)
 	space->pn_map = NULL;
 	space->pn_map_len = 0;
 }
+EXPORT_SYMBOL_GPL(quic_pnspace_free);
 
 /* Expand the bitmap tracking received packet numbers.  Ensures the pn_map
  * bitmap can cover at least @size packet numbers.  Allocates a larger bitmap,
@@ -89,6 +91,7 @@ int quic_pnspace_check(struct quic_pnspace *space, s64 pn)
 
 	return 0;
 }
+EXPORT_SYMBOL_GPL(quic_pnspace_check);
 
 /* Advance base_pn past contiguous received packet numbers.  Finds the next gap
  * (unreceived packet) beyond @pn, shifts the bitmap, and updates base_pn
@@ -191,6 +194,7 @@ int quic_pnspace_mark(struct quic_pnspace *space, s64 pn, gfp_t gfp)
 	space->last_max_pn_time = space->max_pn_time;
 	return 0;
 }
+EXPORT_SYMBOL_GPL(quic_pnspace_mark);
 
 /* Find the next gap in received packet numbers. Scans pn_map for a gap
  * starting from *@iter. A gap is a contiguous block of unreceived packets
@@ -271,3 +275,4 @@ u16 quic_pnspace_num_gabs(struct quic_pnspace *space,
 
 	return ngaps;
 }
+EXPORT_SYMBOL_GPL(quic_pnspace_num_gabs);

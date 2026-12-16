@@ -10,7 +10,7 @@
  *    Xin Long <lucien.xin@gmail.com>
  */
 
-#include <crypto/utils.h>
+#include <crypto/algapi.h>
 
 #include "socket.h"
 
@@ -359,7 +359,7 @@ static int quic_packet_deferred_schedule(struct sk_buff *skb)
 		return 0;
 
 	if (sk_rmem_alloc_get(sk) + len > sk->sk_rcvbuf ||
-	    !__sk_rmem_schedule(sk, len, false)) {
+	    !quic_sk_rmem_schedule(sk, len)) {
 		QUIC_INC_STATS(sock_net(sk), QUIC_MIB_PKT_RCVDROP);
 		kfree_skb(skb);
 		return -ENOBUFS;
@@ -1511,7 +1511,7 @@ static int quic_packet_process_error(struct sock *sk, struct sk_buff *skb,
 	}
 
 send:
-	quic_outq_transmit_close(sk, cb->errframe, cb->errcode, cb->level);
+	quic_outq_transmit_close(sk, cb->errframe, cb->errcode);
 	kfree_skb(skb);
 	return err;
 }
@@ -1521,7 +1521,7 @@ static int quic_packet_backlog_tail(struct sock *sk, struct sk_buff *skb)
 	int len = skb->truesize;
 
 	if (sk_rmem_alloc_get(sk) + len > sk->sk_rcvbuf ||
-	    !__sk_rmem_schedule(sk, len, false)) {
+	    !quic_sk_rmem_schedule(sk, len)) {
 		QUIC_INC_STATS(sock_net(sk), QUIC_MIB_PKT_RCVDROP);
 		kfree_skb(skb);
 		return -ENOBUFS;
@@ -1999,7 +1999,7 @@ static int quic_packet_app_process_done(struct sock *sk, struct sk_buff *skb,
 	struct quic_skb_cb *cb = QUIC_SKB_CB(skb);
 	struct quic_inqueue *inq = quic_inq(sk);
 	s64 max_bidi, max_uni;
-	u8 frame;
+	u16 type;
 
 	/* Only process migration on the latest PN seen. */
 	if (cb->number == space->max_pn_seen)
@@ -2020,14 +2020,14 @@ static int quic_packet_app_process_done(struct sock *sk, struct sk_buff *skb,
 		 * pending flag on send failure so a later packet retries.
 		 */
 		if (max_uni) {
-			frame = QUIC_FRAME_MAX_STREAMS_UNI;
-			if (quic_outq_transmit_frame(sk, frame, &max_uni, 0,
+			type = QUIC_FRAME_MAX_STREAMS_UNI;
+			if (quic_outq_transmit_frame(sk, type, &max_uni, 0,
 						     true, gfp))
 				streams->recv.uni_pending = 1;
 		}
 		if (max_bidi) {
-			frame = QUIC_FRAME_MAX_STREAMS_BIDI;
-			if (quic_outq_transmit_frame(sk, frame, &max_bidi, 0,
+			type = QUIC_FRAME_MAX_STREAMS_BIDI;
+			if (quic_outq_transmit_frame(sk, type, &max_bidi, 0,
 						     true, gfp))
 				streams->recv.bidi_pending = 1;
 		}

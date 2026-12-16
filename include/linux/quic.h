@@ -16,23 +16,9 @@
 
 struct sock;
 
-#if IS_REACHABLE(CONFIG_IP_QUIC)
 int quic_do_setsockopt(struct sock *sk, int optname, sockptr_t optval,
 		       unsigned int optlen);
 int quic_do_getsockopt(struct sock *sk, int optname, sockptr_t optval,
 		       sockptr_t optlen);
-#else
-static inline int quic_do_setsockopt(struct sock *sk, int optname,
-				     sockptr_t optval, unsigned int optlen)
-{
-	return -EOPNOTSUPP;
-}
-
-static inline int quic_do_getsockopt(struct sock *sk, int optname,
-				     sockptr_t optval, sockptr_t optlen)
-{
-	return -EOPNOTSUPP;
-}
-#endif
 
 #endif

@@ -109,7 +109,7 @@ static struct quic_stream *quic_stream_create(struct quic_stream_table *streams,
 	 * opened.
 	 */
 	while (stream_id <= max_stream_id) {
-		stream = kzalloc_obj(*stream, gfp);
+		stream = kzalloc(sizeof(*stream), gfp);
 		if (!stream)
 			goto free;
 
@@ -351,7 +351,8 @@ int quic_stream_init(struct quic_stream_table *streams)
 	struct hlist_head *head;
 	int i;
 
-	head = kmalloc_objs(*head, QUIC_STREAM_HT_SIZE, GFP_KERNEL_ACCOUNT);
+	head = kmalloc_array(QUIC_STREAM_HT_SIZE, sizeof(*head),
+			     GFP_KERNEL_ACCOUNT);
 	if (!head)
 		return -ENOMEM;
 	for (i = 0; i < QUIC_STREAM_HT_SIZE; i++)

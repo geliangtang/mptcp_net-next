@@ -18,6 +18,13 @@
 #include <sys/socket.h> /* for MSG_* flags */
 #endif
 
+enum {
+	IPPROTO_QUIC = 261, /* A UDP-Based Multiplexed Secure Transport */
+#define IPPROTO_QUIC		IPPROTO_QUIC
+};
+
+#define SOL_QUIC	288
+
 /* NOTE: Structure descriptions are specified in:
  * https://datatracker.ietf.org/doc/html/draft-lxin-quic-socket-apis
  */
@@ -129,6 +136,7 @@ struct quic_crypto_secret {
 
 enum quic_cong_algo {
 	QUIC_CONG_ALG_RENO,
+	QUIC_CONG_ALG_CUBIC,
 	QUIC_CONG_ALG_MAX,
 };
 

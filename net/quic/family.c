@@ -78,9 +78,13 @@ static int quic_v4_flow_route(struct sock *sk, union quic_addr *da,
 	fl4->flowi4_oif = quic_get_dev_if(sk, da);
 
 	fl4->flowi4_scope = ip_sock_rt_scope(sk);
+#ifdef flowi4_dscp
 	fl4->flowi4_dscp = inet_sk_dscp(inet_sk(sk));
+#else
+	fl4->flowi4_tos = ip_sock_rt_tos(sk);
+#endif
 
-	fl4->flowi4_uid = sk_uid(sk);
+	fl4->flowi4_uid = sk->sk_uid;
 	fl4->flowi4_mark = sk->sk_mark;
 
 	security_sk_classify_flow(sk, flowi4_to_flowi_common(fl4));
@@ -116,7 +120,11 @@ static int quic_v6_flow_route(struct sock *sk, union quic_addr *da,
 	fl6->flowi6_proto = IPPROTO_UDP;
 	fl6->flowi6_oif = quic_get_dev_if(sk, da);
 
+#ifdef inet6_test_bit
 	if (inet6_test_bit(SNDFLOW, sk)) {
+#else
+	if (np->sndflow) {
+#endif
 		fl6->flowlabel = (da->v6.sin6_flowinfo & IPV6_FLOWINFO_MASK);
 		if (fl6->flowlabel & IPV6_FLOWLABEL_MASK) {
 			flowlabel = fl6_sock_lookup(sk, fl6->flowlabel);
@@ -127,7 +135,7 @@ static int quic_v6_flow_route(struct sock *sk, union quic_addr *da,
 	}
 	fl6->flowlabel = ip6_make_flowinfo(np->tclass, fl6->flowlabel);
 
-	fl6->flowi6_uid = sk_uid(sk);
+	fl6->flowi6_uid = sk->sk_uid;
 	fl6->flowi6_mark = sk->sk_mark;
 
 	security_sk_classify_flow(sk, flowi6_to_flowi_common(fl6));
@@ -141,7 +149,7 @@ static int quic_v6_flow_route(struct sock *sk, union quic_addr *da,
 		sa->v6.sin6_addr = fl6->saddr;
 		if ((ipv6_addr_type(&fl6->saddr) & IPV6_ADDR_LINKLOCAL)) {
 			rcu_read_lock();
-			sa->v6.sin6_scope_id = dst_dev_rcu(dst)->ifindex;
+			sa->v6.sin6_scope_id = READ_ONCE(dst->dev)->ifindex;
 			rcu_read_unlock();
 		}
 	}
@@ -176,9 +184,15 @@ static void quic_v4_lower_xmit(struct sock *sk, struct sk_buff *skb,
 	ttl = READ_ONCE(inet_sk(sk)->uc_ttl);
 	if (ttl < 0)
 		ttl = ip4_dst_hoplimit(dst);
+#ifndef LINUX_KERNEL_NO_e3411e326fa4
 	udp_tunnel_xmit_skb((struct rtable *)dst, sk, skb, fl4->saddr,
 			    fl4->daddr, tos, ttl, df, fl4->fl4_sport,
 			    fl4->fl4_dport, false, false, 0);
+#else
+	udp_tunnel_xmit_skb((struct rtable *)dst, sk, skb, fl4->saddr,
+			    fl4->daddr, tos, ttl, df, fl4->fl4_sport,
+			    fl4->fl4_dport, false, false);
+#endif
 }
 
 static void quic_v6_lower_xmit(struct sock *sk, struct sk_buff *skb,
@@ -206,9 +220,14 @@ static void quic_v6_lower_xmit(struct sock *sk, struct sk_buff *skb,
 	ttl = ip6_sk_dst_hoplimit(inet6_sk(sk), fl6, dst);
 	label = ip6_make_flowlabel(sock_net(sk), skb, fl6->flowlabel, true,
 				   fl6);
+#ifndef LINUX_KERNEL_NO_f78c75d84fe8
 	udp_tunnel6_xmit_skb(dst, sk, skb, NULL, &fl6->saddr, &fl6->daddr, tc,
 			     ttl, label, fl6->fl6_sport, fl6->fl6_dport, false,
 			     0);
+#else
+	udp_tunnel6_xmit_skb(dst, sk, skb, NULL, &fl6->saddr, &fl6->daddr, tc,
+			     ttl, label, fl6->fl6_sport, fl6->fl6_dport, false);
+#endif
 }
 
 static void quic_v4_get_msg_addrs(struct sk_buff *skb, union quic_addr *da,
@@ -451,7 +470,7 @@ static void quic_v6_get_pref_addr(struct sock *sk, union quic_addr *addr,
 		dst = __sk_dst_get(sk);
 		if (dst) {
 			rcu_read_lock();
-			addr->v6.sin6_scope_id = dst_dev_rcu(dst)->ifindex;
+			addr->v6.sin6_scope_id = READ_ONCE(dst->dev)->ifindex;
 			rcu_read_unlock();
 		}
 	}
@@ -747,5 +766,11 @@ bool quic_sk_accept_pmtu(struct sock *sk, struct sk_buff *skb)
 
 void quic_sk_destruct(struct sock *sk)
 {
+#ifndef LINUX_KERNEL_NO_1651951ebea5
 	quic_pf_ipv4(sk) ? inet_sock_destruct(sk) : inet6_sock_destruct(sk);
+#else
+	if (!quic_pf_ipv4(sk))
+		inet6_cleanup_sock(sk);
+	inet_sock_destruct(sk);
+#endif
 }

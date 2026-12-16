@@ -10,10 +10,15 @@
  *    Xin Long <lucien.xin@gmail.com>
  */
 
-#include <linux/unaligned.h>
 #include <net/netns/hash.h>
 #include <linux/vmalloc.h>
 #include <linux/jhash.h>
+
+#ifndef LINUX_KERNEL_NO_5f60d5f6bbc1
+#include <linux/unaligned.h>
+#else
+#include <asm/unaligned.h>
+#endif
 
 #include "common.h"
 

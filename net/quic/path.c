@@ -53,7 +53,11 @@ static void quic_udp_sock_put_work(struct work_struct *work)
 	 * to some lockdep warnings.
 	 */
 	sock_hold(sk);
+#ifndef LINUX_KERNEL_NO_944bfc1b1c6f
 	udp_tunnel_sock_release(sk);
+#else
+	udp_tunnel_sock_release(sk->sk_socket);
+#endif
 
 	head = quic_udp_sock_head(sock_net(sk), ntohs(us->addr.v4.sin_port));
 	mutex_lock(&head->lock);
@@ -75,7 +79,7 @@ static struct quic_udp_sock *quic_udp_sock_create(struct sock *sk,
 	struct socket *sock;
 	int err;
 
-	us = kmalloc_obj(*us);
+	us = kmalloc(sizeof(*us), GFP_KERNEL);
 	if (!us)
 		return ERR_PTR(-ENOMEM);
 
@@ -90,7 +94,11 @@ static struct quic_udp_sock *quic_udp_sock_create(struct sock *sk,
 	tuncfg.encap_type = 1;
 	tuncfg.encap_rcv = quic_udp_rcv;
 	tuncfg.encap_err_lookup = quic_udp_err;
+#ifndef LINUX_KERNEL_NO_2cba193628fe
 	setup_udp_tunnel_sock(net, sock->sk, &tuncfg);
+#else
+	setup_udp_tunnel_sock(net, sock, &tuncfg);
+#endif
 
 	refcount_set(&us->refcnt, 1);
 	us->sk = sock->sk;
@@ -181,7 +189,7 @@ int quic_path_bind(struct sock *sk, struct quic_path_group *paths, u8 path)
 		mutex_lock(&head->lock);
 		us = quic_udp_sock_lookup(sk, a, port);
 		if (us) {
-			if (!uid_eq(current_fsuid(), sk_uid(us->sk))) {
+			if (!uid_eq(current_fsuid(), us->sk->sk_uid)) {
 				mutex_unlock(&head->lock);
 				return -EADDRINUSE;
 			}
@@ -207,9 +215,15 @@ int quic_path_bind(struct sock *sk, struct quic_path_group *paths, u8 path)
 		return 0;
 	}
 
+#ifndef LINUX_KERNEL_NO_91d0b78c5177
 	inet_sk_get_local_port_range(sk, &low, &high);
 	remaining = (high - low) + 1;
 	rover = get_random_u32_below(remaining) + low;
+#else
+	inet_get_local_port_range(net, &low, &high);
+	remaining = (high - low) + 1;
+	rover = (int)(((u64)get_random_u32() * remaining) >> 32) + low;
+#endif
 	do {
 		rover++;
 		if (rover < low || rover > high)

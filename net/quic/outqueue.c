@@ -183,7 +183,8 @@ int quic_outq_flow_control(struct sock *sk, struct quic_stream *stream,
 			   u32 bytes, bool sndblock, gfp_t gfp)
 {
 	struct quic_outqueue *outq = quic_outq(sk);
-	u8 frame, blocked = 0, transmit = 0;
+	u8 blocked = 0, transmit = 0;
+	u16 type;
 
 	/* Check connection-level flow control. */
 	if (outq->bytes + bytes <= outq->max_bytes)
@@ -193,9 +194,9 @@ int quic_outq_flow_control(struct sock *sk, struct quic_stream *stream,
 	 * max_bytes has been updated via a received MAX_DATA frame.
 	 */
 	if (!outq->max_bytes || outq->last_max_bytes < outq->max_bytes) {
-		frame = QUIC_FRAME_DATA_BLOCKED;
+		type = QUIC_FRAME_DATA_BLOCKED;
 		if (sndblock && !outq->data_blocked &&
-		    !quic_outq_transmit_frame(sk, frame, outq, 0, true, gfp)) {
+		    !quic_outq_transmit_frame(sk, type, outq, 0, true, gfp)) {
 			outq->last_max_bytes = outq->max_bytes;
 			outq->data_blocked = 1;
 			transmit = 1;
@@ -214,9 +215,9 @@ stream_out:
 	 */
 	if (!stream->send.max_bytes ||
 	    stream->send.last_max_bytes < stream->send.max_bytes) {
-		frame = QUIC_FRAME_STREAM_DATA_BLOCKED;
+		type = QUIC_FRAME_STREAM_DATA_BLOCKED;
 		if (sndblock && !stream->send.data_blocked &&
-		    !quic_outq_transmit_frame(sk, frame, stream, 0, true,
+		    !quic_outq_transmit_frame(sk, type, stream, 0, true,
 					      gfp)) {
 			stream->send.last_max_bytes = stream->send.max_bytes;
 			stream->send.data_blocked = 1;
@@ -510,7 +511,7 @@ static u8 quic_level_prio(u8 level)
 	return level ?: QUIC_CRYPTO_MAX;
 }
 
-static u8 quic_frame_prio(u8 type)
+static u8 quic_frame_prio(u16 type)
 {
 	return !quic_frame_ping(type) * (1 + quic_frame_ack_eliciting(type));
 }
@@ -643,57 +644,67 @@ void quic_outq_transmit_probe(struct sock *sk, gfp_t gfp)
 	quic_timer_reset(sk, QUIC_TIMER_PMTU, paths->plpmtud_interval);
 }
 
-/* Queue and send a CONNECTION_CLOSE frame to terminate the connection. */
-void quic_outq_transmit_close(struct sock *sk, u8 type, u32 errcode, u8 level)
+/* Queue and send a CONNECTION_CLOSE frame to terminate the connection.
+ *
+ * rfc9000#section-10.2.3: send the close at every level we still have send
+ * keys for, so the peer can process at least one.  Keys of a level are
+ * discarded once the peer is known to process the next one.
+ */
+void quic_outq_transmit_close(struct sock *sk, u16 frame, u32 errcode)
 {
 	struct quic_outqueue *outq = quic_outq(sk);
 	struct quic_connection_close c = {};
 	gfp_t gfp = GFP_KERNEL;
+	u8 i;
 
-	c.errcode = errcode;
-	c.frame = type;
-	quic_inq_event_recv(sk, QUIC_EVENT_CONNECTION_CLOSE, &c, sizeof(c),
-			    gfp);
+	if (errcode) {
+		c.errcode = errcode;
+		c.frame = frame;
+		quic_inq_event_recv(sk, QUIC_EVENT_CONNECTION_CLOSE, &c,
+				    sizeof(c), gfp);
+		outq->close_errcode = errcode;
+		outq->close_frame = frame;
+	}
 
-	outq->close_errcode = errcode;
-	outq->close_frame = type;
+	for (i = 0; i <= QUIC_CRYPTO_HANDSHAKE; i++) {
+		if (!quic_crypto(sk, i)->send_ready)
+			continue;
+		quic_outq_transmit_frame(sk, QUIC_FRAME_CONNECTION_CLOSE, &i, 0,
+					 true, gfp);
+	}
 
-	quic_outq_transmit_frame(sk, QUIC_FRAME_CONNECTION_CLOSE, &level, 0,
-				 false, gfp);
+	quic_outq_transmit(sk, gfp); /* Flush the queued close frames. */
 	quic_set_state(sk, QUIC_SS_CLOSED);
 }
 
-/* Send an application-level CONNECTION_CLOSE frame, typically called by
- * close() or shutdown().
+/* Send an application-initiated close, typically from close() or shutdown().
+ *
+ * CONNECTION_CLOSE_APP is sent once the handshake is confirmed; before that
+ * it is not allowed in Initial and Handshake packets, so fall back to
+ * quic_outq_transmit_close().
  */
 void quic_outq_transmit_app_close(struct sock *sk)
 {
 	struct quic_outqueue *outq = quic_outq(sk);
+	u8 level = QUIC_CRYPTO_APP;
 	gfp_t gfp = GFP_KERNEL;
-	u8 type, level;
 
 	if (quic_is_closed(sk) || quic_is_listen(sk))
 		return;
 
-	if (quic_is_establishing(sk)) {
-		/* Handshake in progress: send in INITIAL/HANDSHAKE packets. */
-		level = quic_paths(sk)->validated ? QUIC_CRYPTO_HANDSHAKE :
-						    QUIC_CRYPTO_INITIAL;
-		type = QUIC_FRAME_CONNECTION_CLOSE;
+	if (!quic_is_confirmed(sk)) {
 		/* Keep a TLS alert (rfc9001#section-4.8). */
 		if (outq->close_errcode < QUIC_TRANSPORT_ERROR_CRYPTO ||
 		    outq->close_errcode > QUIC_TRANSPORT_ERROR_CRYPTO + 0xff)
 			outq->close_errcode = QUIC_TRANSPORT_ERROR_APPLICATION;
-		goto out;
+		quic_outq_transmit_close(sk, 0, 0);
+		return;
 	}
 
-	level = QUIC_CRYPTO_APP;
-	type = QUIC_FRAME_CONNECTION_CLOSE_APP;
 	outq->close_pending = 1;
 	quic_outq_transmit(sk, gfp); /* Flush before sending close frame. */
-
-out:
-	quic_outq_transmit_frame(sk, type, &level, 0, false, gfp);
+	quic_outq_transmit_frame(sk, QUIC_FRAME_CONNECTION_CLOSE_APP, &level, 0,
+				 false, gfp);
 }
 
 /* Processes frames in a sent packet that have been ACKed. */
@@ -1419,7 +1430,7 @@ void quic_outq_update_path(struct sock *sk)
 }
 
 /* Find a queued control frame of the given type and path, or NULL. */
-struct quic_frame *quic_outq_control_find(struct sock *sk, u8 type, u8 path)
+struct quic_frame *quic_outq_control_find(struct sock *sk, u16 type, u8 path)
 {
 	struct quic_frame *pos;
 
@@ -1434,7 +1445,7 @@ struct quic_frame *quic_outq_control_find(struct sock *sk, u8 type, u8 path)
  * This function creates a new quic_frame with the given type and data, sets
  * the path for the frame, and appends it to the control frame queue.
  */
-int quic_outq_transmit_frame(struct sock *sk, u8 type, void *data, u8 path,
+int quic_outq_transmit_frame(struct sock *sk, u16 type, void *data, u8 path,
 			     bool cork, gfp_t gfp)
 {
 	struct quic_frame *frame;

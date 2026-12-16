@@ -11,8 +11,8 @@
  */
 
 #include <crypto/skcipher.h>
+#include <crypto/algapi.h>
 #include <linux/skbuff.h>
-#include <crypto/utils.h>
 #include <crypto/aead.h>
 #include <crypto/hash.h>
 #include <linux/quic.h>
@@ -467,12 +467,16 @@ static void *quic_crypto_aead_mem_alloc(struct crypto_aead *tfm, u32 ctx_size,
 
 static void quic_crypto_done(void *data, int err)
 {
+	struct crypto_async_request *base = data;
 	struct sk_buff *skb = data;
 	struct quic_crypto *crypto;
 	struct quic_skb_cb *cb;
 
 	if (err == -EINPROGRESS)
 		return;
+
+	if (base->flags == CRYPTO_TFM_REQ_MAY_BACKLOG)
+		skb = base->data;
 
 	cb = QUIC_SKB_CB(skb);
 	crypto = *(struct quic_crypto **)cb->crypto_ctx;
@@ -568,7 +572,7 @@ static int quic_crypto_payload_protect(struct quic_crypto *crypto,
 	}
 
 	aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
-				  quic_crypto_done, skb);
+				  (void *)quic_crypto_done, skb);
 	*(struct quic_crypto **)ctx = crypto;
 	atomic_inc(&crypto->async_pending[phase]);
 	cb->crypto_ctx = ctx; /* Async free context for quic_crypto_done() */
@@ -628,6 +632,7 @@ out:
 		crypto->key_update_send_time = quic_ktime_get_us();
 	return 0;
 }
+EXPORT_SYMBOL_GPL(quic_crypto_encrypt);
 
 /* Decrypts a QUIC packet after reception.  This function removes header
  * protection, decrypts the payload, and processes any key updates if the key
@@ -748,6 +753,7 @@ err:
 		err = -EKEYEXPIRED;
 	return err;
 }
+EXPORT_SYMBOL_GPL(quic_crypto_decrypt);
 
 int quic_crypto_set_cipher(struct quic_crypto *crypto, u32 type)
 {
@@ -854,6 +860,7 @@ int quic_crypto_set_secret(struct quic_crypto *crypto,
 	crypto->send_ready = 1;
 	return 0;
 }
+EXPORT_SYMBOL_GPL(quic_crypto_set_secret);
 
 /* Save token secret in Initial TX secret (phase 1) for token generation. */
 int quic_crypto_set_token_secret(struct quic_crypto *crypto)
@@ -940,6 +947,7 @@ int quic_crypto_key_update(struct quic_crypto *crypto)
 	crypto->key_derived = 1;
 	return 0;
 }
+EXPORT_SYMBOL_GPL(quic_crypto_key_update);
 
 void quic_crypto_free(struct quic_crypto *crypto)
 {
@@ -960,6 +968,7 @@ void quic_crypto_free(struct quic_crypto *crypto)
 
 	memzero_explicit(crypto, offsetof(struct quic_crypto, send_offset));
 }
+EXPORT_SYMBOL_GPL(quic_crypto_free);
 
 #define QUIC_INITIAL_SALT_V1 \
 	"\x38\x76\x2c\xf7\xf5\x59\x34\xb3\x4d\x17" \
@@ -1045,6 +1054,7 @@ out:
 	memzero_explicit(&srt, sizeof(srt));
 	return err;
 }
+EXPORT_SYMBOL_GPL(quic_crypto_initial_keys_install);
 
 #define QUIC_RETRY_KEY_V1 \
 	"\xbe\x0c\x69\x0b\x9f\x66\x57\x5a\x1d\x76\x6b\x54\xe3\x68\xc8\x4e"
@@ -1127,6 +1137,7 @@ int quic_crypto_get_retry_tag(struct quic_crypto *crypto, struct sk_buff *skb,
 	kfree_sensitive(pseudo_retry);
 	return err;
 }
+EXPORT_SYMBOL_GPL(quic_crypto_get_retry_tag);
 
 /* Protect or unprotect a token using the token AEAD transform and IV.
  *
@@ -1228,6 +1239,7 @@ out:
 	kfree_sensitive(token_buf);
 	return err;
 }
+EXPORT_SYMBOL_GPL(quic_crypto_generate_token);
 
 /* Validate a Retry or address validation token.
  *
@@ -1306,6 +1318,7 @@ out:
 	kfree_sensitive(token_buf);
 	return err;
 }
+EXPORT_SYMBOL_GPL(quic_crypto_verify_token);
 
 /* Derive a secret using HKDF-Extract and HKDF-Expand with the given label.
  * Used to generate a stateless reset token or session resumption master key.
@@ -1332,3 +1345,4 @@ out:
 	memzero_explicit(secret, sizeof(secret));
 	return err;
 }
+EXPORT_SYMBOL_GPL(quic_crypto_derive_secret);

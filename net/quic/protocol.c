@@ -13,8 +13,11 @@
 #include <net/inet_common.h>
 #include <linux/proc_fs.h>
 #include <net/protocol.h>
-#include <net/rps.h>
 #include <net/tls.h>
+
+#ifndef LINUX_KERNEL_NO_490a79faf95e
+#include <net/rps.h>
+#endif
 
 #include "socket.h"
 
@@ -31,8 +34,13 @@ long sysctl_quic_mem[3];
 int sysctl_quic_rmem[3];
 int sysctl_quic_wmem[3];
 
+#ifndef LINUX_KERNEL_NO_449f68f8fffa
 static int quic_inet_connect(struct socket *sock, struct sockaddr_unsized *addr,
 			     int addr_len, int flags)
+#else
+static int quic_inet_connect(struct socket *sock, struct sockaddr *addr,
+			     int addr_len, int flags)
+#endif
 {
 	struct sock *sk = sock->sk;
 
@@ -296,7 +304,7 @@ static int quic_conns_seq_show(struct seq_file *seq, void *v)
 		   READ_ONCE(sk->sk_sndbuf), READ_ONCE(sk->sk_rcvbuf));
 
 	uid = from_kuid_munged(seq_user_ns(seq), sock_net_uid(net, sk));
-	seq_printf(seq, "%u\t%llu\n", uid, sock_i_ino(sk));
+	seq_printf(seq, "%u\t%llu\n", uid, (u64)sock_i_ino(sk));
 
 	return 0;
 }
@@ -352,7 +360,7 @@ static int quic_eps_seq_show(struct seq_file *seq, void *v)
 	quic_seq_dump_addr(seq, quic_path_uaddr(paths, 0));
 
 	uid = from_kuid_munged(seq_user_ns(seq), sock_net_uid(net, sk));
-	seq_printf(seq, "%u\t%llu\n", uid, sock_i_ino(sk));
+	seq_printf(seq, "%u\t%llu\n", uid, (u64)sock_i_ino(sk));
 
 	return 0;
 }
@@ -407,10 +415,23 @@ static const struct snmp_mib quic_snmp_list[] = {
 	SNMP_MIB_ITEM("QuicFrmRetrans", QUIC_MIB_FRM_RETRANS),
 	SNMP_MIB_ITEM("QuicFrmOutCloses", QUIC_MIB_FRM_OUTCLOSES),
 	SNMP_MIB_ITEM("QuicFrmInCloses", QUIC_MIB_FRM_INCLOSES),
+#ifndef snmp_get_cpu_field_batch_cnt
+	SNMP_MIB_SENTINEL
+#endif
 };
 
 static int quic_snmp_seq_show(struct seq_file *seq, void *v)
 {
+#ifndef snmp_get_cpu_field_batch_cnt
+	unsigned long buff[QUIC_MIB_MAX];
+	struct net *net = seq->private;
+	u32 idx;
+
+	memset(buff, 0, sizeof(unsigned long) * QUIC_MIB_MAX);
+
+	snmp_get_cpu_field_batch(buff, quic_snmp_list, quic_net(net)->stat);
+	for (idx = 0; quic_snmp_list[idx].name; idx++)
+#else
 	unsigned long buff[ARRAY_SIZE(quic_snmp_list)];
 	const int cnt = ARRAY_SIZE(quic_snmp_list);
 	struct net *net = seq->private;
@@ -421,6 +442,7 @@ static int quic_snmp_seq_show(struct seq_file *seq, void *v)
 	snmp_get_cpu_field_batch_cnt(buff, quic_snmp_list, cnt,
 				     quic_net(net)->stat);
 	for (idx = 0; idx < cnt; idx++)
+#endif
 		seq_printf(seq, "%-32s\t%lu\n", quic_snmp_list[idx].name,
 			   buff[idx]);
 
@@ -634,7 +656,7 @@ static struct pernet_operations quic_net_ops = {
 #if IS_ENABLED(CONFIG_SYSCTL)
 static struct ctl_table_header *quic_sysctl_header;
 
-static const struct ctl_table quic_table[] = {
+static struct ctl_table quic_table[] = {
 	{
 		.procname	= "quic_mem",
 		.data		= &sysctl_quic_mem,
@@ -658,6 +680,9 @@ static const struct ctl_table quic_table[] = {
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ONE,
 	},
+#ifndef register_sysctl
+	{ /* sentinel */ }
+#endif
 };
 
 static void quic_sysctl_register(void)

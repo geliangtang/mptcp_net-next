@@ -1,13 +1,51 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
 
-NUM_NETIFS=2
-source "$(dirname "${0}")/forwarding/lib.sh"
+td_id=10
+
+simple_if_init()
+{
+	local if_name=$1
+	local addr4=$2
+	local addr6=$3
+	local vrf_name
+
+	vrf_name=v$if_name
+
+	ip link add $vrf_name type vrf table $((td_id++))
+	ip link set dev $vrf_name up
+
+	ip link set dev $if_name master $vrf_name
+	ip link set dev $if_name up
+
+	ip addr add $addr4 dev $if_name
+	ip addr add $addr6 dev $if_name nodad
+}
+
+simple_if_fini()
+{
+	local if_name=$1
+	local addr4=$2
+	local addr6=$3
+	local vrf_name
+
+	vrf_name=v$if_name
+
+	ip addr del $addr4 dev $if_name
+	ip addr del $addr6 dev $if_name
+
+	ip link set dev $if_name down
+	ip link set dev $if_name nomaster
+
+	ip link set dev $vrf_name down
+	ip link del dev $vrf_name
+}
 
 host_create()
 {
-	cveth=${NETIFS[p1]}
-	sveth=${NETIFS[p2]}
+	ip link add veth0 type veth peer name veth1
+	cveth=veth0
+	sveth=veth1
 
 	simple_if_init $cveth 192.0.2.1/24 2001:db8:1::1/64
 	simple_if_init $sveth 192.0.2.2/24 2001:db8:1::2/64
@@ -17,6 +55,8 @@ host_destroy()
 {
 	simple_if_fini $cveth 192.0.2.1/24 2001:db8:1::1/64
 	simple_if_fini $sveth 192.0.2.2/24 2001:db8:1::2/64
+
+	ip link del $cveth
 }
 
 daemon_run()
@@ -54,10 +94,14 @@ cleanup()
 	[ "$unload" = "1" -a -d /sys/module/quic ] && rmmod quic
 	ip link set $cveth mtu 1500
 	ip link set $sveth mtu 1500
+	rm -rf quic_test
 	host_destroy
 }
 
 trap cleanup EXIT
+
+gcc -o quic_test quic_test.c -lpthread -Wall -Wl,--no-as-needed -O2 -g \
+	-D_GNU_SOURCE= || exit $?
 
 [ -d /sys/module/quic ] || unload=1
 
