@@ -12,16 +12,12 @@
 #define _UAPI_LINUX_QUIC_H
 
 #include <linux/types.h>
-#ifdef __KERNEL__
-#include <linux/socket.h>
-#else
+#ifndef __KERNEL__
+#include <netinet/in.h>
 #include <sys/socket.h> /* for MSG_* flags */
 #endif
-
-enum {
-	IPPROTO_QUIC = 261, /* A UDP-Based Multiplexed Secure Transport */
-#define IPPROTO_QUIC		IPPROTO_QUIC
-};
+#include <linux/in.h>
+#include <linux/socket.h>
 
 #define SOL_QUIC	288
 
