@@ -253,6 +253,23 @@ key_serial_t nvme_tls_psk_default(struct key *keyring,
 }
 EXPORT_SYMBOL_GPL(nvme_tls_psk_default);
 
+key_serial_t nvme_tls_psk_any(struct key *keyring)
+{
+	key_ref_t keyref;
+	key_serial_t id;
+
+	if (!keyring)
+		keyring = nvme_keyring;
+	keyref = keyring_search(make_key_ref(keyring, true),
+				&nvme_tls_psk_key_type, "NVMe", false);
+	if (IS_ERR(keyref))
+		return 0;
+	id = key_ref_to_ptr(keyref)->serial;
+	key_ref_put(keyref);
+	return id;
+}
+EXPORT_SYMBOL_GPL(nvme_tls_psk_any);
+
 static int __init nvme_keyring_init(void)
 {
 	int err;

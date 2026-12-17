@@ -2277,6 +2277,7 @@ static int nvme_tcp_alloc_queue(struct nvme_ctrl *nctrl, int qid,
 	struct nvme_tcp_queue *queue = &ctrl->queues[qid];
 	struct file *sock_file;
 	int ret, rcv_pdu_size;
+	key_serial_t keyring;
 	int proto;
 
 	if (!strcmp(ctrl->ctrl.ops->name, "tcp"))
@@ -2430,10 +2431,16 @@ static int nvme_tcp_alloc_queue(struct nvme_ctrl *nctrl, int qid,
 
 	/* If PSKs are configured try to start TLS */
 	if (nvme_is_quic(queue->sock)) {
+		keyring = nvme_keyring_id();
+		if (nctrl->opts->keyring)
+			keyring = key_serial(nctrl->opts->keyring);
 		ret = nvme_quic_handshake(queue->sock, nctrl->opts->traddr,
+					  keyring, pskid,
 					  READ_ONCE(tls_handshake_timeout));
 		if (ret)
 			goto err_init_connect;
+		if (!qid && pskid)
+			nctrl->tls_pskid = pskid;
 	} else if (nvme_tcp_tls_configured(nctrl) && pskid) {
 		ret = nvme_tcp_start_tls(nctrl, queue, pskid);
 		if (ret)
@@ -2639,6 +2646,10 @@ static int nvme_tcp_alloc_admin_queue(struct nvme_ctrl *ctrl)
 				return -ENOKEY;
 			}
 		}
+	} else if (!strcmp(ctrl->ops->name, "quic")) {
+		pskid = nvme_tls_psk_default(ctrl->opts->keyring,
+					      ctrl->opts->host->nqn,
+					      ctrl->opts->subsysnqn);
 	}
 
 	ret = nvme_tcp_alloc_queue(ctrl, 0, pskid);

@@ -15,6 +15,7 @@ struct key *nvme_tls_psk_refresh(struct key *keyring,
 		u8 *data, size_t data_len, const char *digest);
 key_serial_t nvme_tls_psk_default(struct key *keyring,
 		const char *hostnqn, const char *subnqn);
+key_serial_t nvme_tls_psk_any(struct key *keyring);
 
 key_serial_t nvme_keyring_id(void);
 struct key *nvme_tls_key_lookup(key_serial_t key_id);
@@ -27,6 +28,10 @@ static inline struct key *nvme_tls_psk_refresh(struct key *keyring,
 }
 static inline key_serial_t nvme_tls_psk_default(struct key *keyring,
 		const char *hostnqn, const char *subnqn)
+{
+	return 0;
+}
+static inline key_serial_t nvme_tls_psk_any(struct key *keyring)
 {
 	return 0;
 }

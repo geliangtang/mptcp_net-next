@@ -27,6 +27,7 @@ static void nvme_quic_handshake_done(void *data, int status,
 }
 
 int nvme_quic_handshake(struct socket *sock, const char *peername,
+			key_serial_t keyring, key_serial_t pskid,
 			unsigned int timeout)
 {
 	static const char alpn[] = "nvme-quic";
@@ -34,6 +35,7 @@ int nvme_quic_handshake(struct socket *sock, const char *peername,
 	struct tls_handshake_args args = {
 		.ta_sock = sock,
 		.ta_peername = peername,
+		.ta_keyring = keyring,
 		.ta_timeout_ms = timeout * MSEC_PER_SEC,
 		.ta_done = nvme_quic_handshake_done,
 		.ta_data = &hs,
@@ -49,10 +51,20 @@ int nvme_quic_handshake(struct socket *sock, const char *peername,
 		return ret;
 
 	init_completion(&hs.done);
-	if (peername)
-		ret = tls_client_hello_x509(&args, GFP_KERNEL);
-	else
-		ret = tls_server_hello_x509(&args, GFP_KERNEL);
+	if (peername) {
+		if (pskid) {
+			args.ta_my_peerids[0] = pskid;
+			args.ta_num_peerids = 1;
+			ret = tls_client_hello_psk(&args, GFP_KERNEL);
+		} else {
+			ret = tls_client_hello_x509(&args, GFP_KERNEL);
+		}
+	} else {
+		if (pskid)
+			ret = tls_server_hello_psk(&args, GFP_KERNEL);
+		else
+			ret = tls_server_hello_x509(&args, GFP_KERNEL);
+	}
 	if (ret)
 		return ret;
 

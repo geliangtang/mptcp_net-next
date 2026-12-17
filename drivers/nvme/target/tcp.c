@@ -2148,6 +2148,8 @@ static void nvmet_tcp_alloc_queue(struct nvmet_tcp_port *port,
 		sk->sk_data_ready = port->data_ready;
 		write_unlock_bh(&sk->sk_callback_lock);
 		ret = nvme_quic_handshake(newsock, NULL,
+					  key_serial(port->nport->keyring),
+					  nvme_tls_psk_any(port->nport->keyring),
 					  NVME_QUIC_HANDSHAKE_TIMEOUT);
 		if (ret)
 			goto out_sock;

@@ -18,7 +18,6 @@ ns1=""
 ns2=""
 temp_file=""
 loop_dev=""
-quic_helper=""
 quic_pid_ns1=""
 quic_pid_ns2=""
 
@@ -42,7 +41,7 @@ Usage:
 	loss     Enable packet loss (0|1) - default: 0
 	tls      Enable TLS (any non-empty value) - default: ""
 
-	quic and mpquic do not take the tls option.
+	quic and mpquic always use TLS; the tls option is ignored.
 	Set NVME_IO_QUEUES to override the default I/O queue count.
 
 EOF
@@ -67,9 +66,8 @@ validate_params()
 		usage
 	fi
 
-	if [[ "${trtype}" =~ ^(quic|mpquic)$ ]] && [ -n "${tls}" ]; then
-		echo "quic/mpquic does not take the tls option"
-		usage
+	if [[ "${trtype}" =~ ^(quic|mpquic)$ ]]; then
+		tls=""
 	fi
 
 	if [[ ! "${path}" =~ ^[1-4]$ ]]; then
@@ -178,7 +176,7 @@ cleanup()
 	#kill "$monitor_pid_ns2" 2>/dev/null
 	#wait "$monitor_pid_ns2" 2>/dev/null
 
-	if [ -n "$tls" ]; then
+	if [ -n "$tls" ] || [[ "${trtype}" =~ ^(quic|mpquic)$ ]]; then
 		kill "$tlshd_pid_ns1" 2>/dev/null
 		wait "$tlshd_pid_ns1" 2>/dev/null
 
@@ -212,8 +210,8 @@ cleanup()
 
 quic_agent_ready()
 {
-	awk -v pid="$1" '$2 == 16 && $3 == pid && $4 != "00000000" { found=1 }
-			 END { exit !found }' "/proc/$1/net/netlink"
+	ip netns exec "$1" awk '$2 == 16 && $4 != "00000000" { found=1 }
+			 END { exit !found }' /proc/net/netlink
 }
 
 # $tc_args needs word splitting to pass multiple arguments to netem
@@ -303,21 +301,25 @@ init()
 	fi
 
 	if [[ "${trtype}" =~ ^(quic|mpquic)$ ]]; then
-		# Allow one handshake per I/O queue in addition to discovery
-		# and admin connections. NVMe defaults to one queue per CPU.
-		backlog=$((16 + path * $(getconf _NPROCESSORS_ONLN)))
-		ip netns exec "$ns1" "$quic_helper" tlshd "$backlog" nvme-quic &
+		local key
+
+		keyctl clear @s
+		key=$(nvme keys gen-tls-psk)
+		nvme keys insert-tls-psk --subsysnqn="${nqn}" -d "${key}"
+		nvme keys insert-tls-psk \
+			--subsysnqn=nqn.2014-08.org.nvmexpress.discovery -d "${key}"
+		ip netns exec "$ns1" /usr/sbin/tlshd &
 		quic_pid_ns1=$!
-		ip netns exec "$ns2" "$quic_helper" tlshd "$backlog" nvme-quic &
+		ip netns exec "$ns2" /usr/sbin/tlshd &
 		quic_pid_ns2=$!
 
-		for pid in "$quic_pid_ns1" "$quic_pid_ns2"; do
+		for netns in "$ns1" "$ns2"; do
 			for i in $(seq 1 50); do
-				quic_agent_ready "$pid" && break
+				quic_agent_ready "$netns" && break
 				sleep 0.1
 			done
-			quic_agent_ready "$pid" ||
-				echo "quic handshake agent $pid not ready" >&2
+			quic_agent_ready "$netns" ||
+				echo "quic handshake agent in $netns not ready" >&2
 		done
 	fi
 
@@ -693,20 +695,13 @@ run_host()
 }
 
 if [[ "${trtype}" =~ ^(quic|mpquic)$ ]]; then
-	mptcp_lib_check_tools nvme fio
+	mptcp_lib_check_tools nvme fio tlshd keyctl
 else
 	mptcp_lib_check_tools nvme fio keyctl tlshd
 fi
 validate_params
 
 if [[ "${trtype}" =~ ^(quic|mpquic)$ ]]; then
-	script_dir=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
-	quic_helper="${script_dir}/quic_test"
-	[ -x "${quic_helper}" ] || quic_helper="${script_dir}/../quic_test"
-	if [ ! -x "${quic_helper}" ]; then
-		echo "build quic_test first"
-		exit "${KSFT_FAIL}"
-	fi
 	if ! modprobe nvmet-transport-5 2>/dev/null; then
 		echo "nvmet QUIC transport unavailable; enable CONFIG_NVME_TARGET_QUIC"
 		exit "${KSFT_FAIL}"
@@ -714,6 +709,10 @@ if [[ "${trtype}" =~ ^(quic|mpquic)$ ]]; then
 	if ! modprobe nvme-quic 2>/dev/null; then
 		echo "NVMe QUIC host transport unavailable; enable CONFIG_NVME_QUIC"
 		exit "${KSFT_FAIL}"
+	fi
+	if ! grep -aq "conn timeout error" /usr/sbin/tlshd; then
+		echo "tlshd has no QUIC support; rebuild ktls-utils with HAVE_GNUTLS_QUIC"
+		exit "${KSFT_SKIP}"
 	fi
 fi
 

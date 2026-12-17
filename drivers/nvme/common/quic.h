@@ -2,6 +2,7 @@
 #ifndef _NVME_QUIC_H
 #define _NVME_QUIC_H
 
+#include <linux/key-type.h>
 #include <net/sock.h>
 #include <uapi/linux/quic.h>
 
@@ -10,6 +11,7 @@
 struct kvec;
 
 int nvme_quic_handshake(struct socket *sock, const char *peername,
+			key_serial_t keyring, key_serial_t pskid,
 			unsigned int timeout);
 int nvme_quic_sendmsg(struct socket *sock, struct msghdr *msg, bool new_stream,
 		      u32 path_id);

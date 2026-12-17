@@ -16,10 +16,9 @@ skip()
 [[ $EUID == 0 ]] || skip "root required"
 [[ $mode == quic || $mode == mpquic ]] ||
 	skip "usage: $0 [quic|mpquic]"
-script_dir=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
-helper="$script_dir/quic_test"
-[[ -x $helper ]] || helper="$net_dir/quic_test"
-[[ -x $helper ]] || skip "build quic_test first"
+[[ -x /usr/sbin/tlshd ]] || skip "tlshd required"
+grep -aq "conn timeout error" /usr/sbin/tlshd ||
+	skip "tlshd has no QUIC support; rebuild ktls-utils with HAVE_GNUTLS_QUIC"
 modprobe nvmet-transport-5 2>/dev/null ||
 	skip "nvmet QUIC transport unavailable; enable CONFIG_NVME_TARGET_QUIC"
 modprobe nvme-quic 2>/dev/null ||
@@ -27,6 +26,7 @@ modprobe nvme-quic 2>/dev/null ||
 command -v fio >/dev/null 2>&1 || skip "fio is required"
 command -v nvme >/dev/null 2>&1 ||
 	skip "nvme-cli is required for namespace flush"
+command -v keyctl >/dev/null 2>&1 || skip "keyctl is required"
 cfg=/sys/kernel/config/nvmet
 [[ -d $cfg/ports ]] || skip "mount configfs and load nvmet"
 
@@ -61,6 +61,13 @@ cleanup()
 	if [[ -n $loop_dev ]]; then
 		losetup -d "$loop_dev"
 	fi
+	for keyid in $(keyctl list %:.nvme 2>/dev/null |
+		       grep -E "psk:.*(${nqn}|discovery)" |
+		       awk -F: '{print $1}' |
+		       tr -d ' '); do
+		keyctl unlink "$keyid" %:.nvme 2>/dev/null &&
+		echo "remove key $keyid"
+	done
 	cleanup_all_ns
 	rm -rf "$tmp"
 }
@@ -77,16 +84,19 @@ for i in 1 2 3 4; do
 	ip netns exec "$target" tc qdisc replace dev "t$i" root netem rate 1000mbit
 done
 
-# Each agent sees only the handshake requests in its test namespace.
-handshake_requests=16
 agent_ready()
 {
-	awk -v pid="$1" '$2 == 16 && $3 == pid && $4 != "00000000" { found=1 }
-			 END { exit !found }' "/proc/$1/net/netlink"
+	ip netns exec "$1" awk '$2 == 16 && $4 != "00000000" { found=1 }
+			 END { exit !found }' /proc/net/netlink
 }
+keyctl clear @s
+key=$(nvme keys gen-tls-psk)
+nvme keys insert-tls-psk --subsysnqn="$nqn" -d "$key"
+nvme keys insert-tls-psk \
+	--subsysnqn=nqn.2014-08.org.nvmexpress.discovery -d "$key"
 for ns in "$host" "$target"; do
-	ip netns exec "$ns" "$helper" tlshd "$handshake_requests" nvme-quic &
-	slowwait 5 agent_ready "$!"
+	ip netns exec "$ns" /usr/sbin/tlshd &
+	slowwait 5 agent_ready "$ns"
 done
 
 mkdir "$subsys"
