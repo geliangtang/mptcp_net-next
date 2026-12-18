@@ -10,6 +10,8 @@ path="${3:-1}"
 iopolicy=${4:-"numa"} # round-robin, queue-depth
 loss=${5:-0}
 tls=${6:-""}
+rdma_type="${RDMA_TYPE:-rxe}"
+rdma_mode=""
 nqn="nqn.2014-08.org.nvmexpress.${trtype}dev.$$.${RANDOM}"
 ns=1
 port=$((RANDOM % 10000 + 20000))
@@ -35,14 +37,16 @@ Usage:
 	$(basename "$0") [adrfam] [trtype] [path] [iopolicy] [loss] [tls]
 
 	adrfam   Address family (ipv4|ipv6|v4map) - default: ipv4
-	trtype   Transport type (tcp|mptcp|quic|mpquic) - default: mptcp
+	trtype   Transport type (tcp|mptcp|rdma|quic|mpquic) - default: mptcp
 	path     Number of NVMe multipath controllers (1-4) - default: 1
 	iopolicy I/O policy (numa|round-robin|queue-depth) - default: numa
 	loss     Enable packet loss (0|1) - default: 0
 	tls      Enable TLS (any non-empty value) - default: ""
 
-	quic and mpquic always use TLS; the tls option is ignored.
+	quic and mpquic always use TLS; rdma has no TLS.
+	The tls option is ignored for these transports.
 	Set NVME_IO_QUEUES to override the default I/O queue count.
+	Set RDMA_TYPE to rxe (default) or siw for the rdma transport.
 
 EOF
 exit ${KSFT_FAIL}
@@ -61,13 +65,18 @@ validate_params()
 		usage
 	fi
 
-	if [[ ! "${trtype}" =~ ^(tcp|mptcp|quic|mpquic)$ ]]; then
-		echo "Invalid trtype ${trtype}. Must be tcp, mptcp, quic or mpquic"
+	if [[ ! "${trtype}" =~ ^(tcp|mptcp|rdma|quic|mpquic)$ ]]; then
+		echo "Invalid trtype ${trtype}. Must be tcp, mptcp, rdma, quic or mpquic"
 		usage
 	fi
 
-	if [[ "${trtype}" =~ ^(quic|mpquic)$ ]]; then
+	if [[ "${trtype}" =~ ^(quic|mpquic|rdma)$ ]]; then
 		tls=""
+	fi
+
+	if [ "${trtype}" = "rdma" ] && [[ ! "${rdma_type}" =~ ^(rxe|siw)$ ]]; then
+		echo "Invalid RDMA_TYPE ${rdma_type}. Must be rxe or siw"
+		usage
 	fi
 
 	if [[ ! "${path}" =~ ^[1-4]$ ]]; then
@@ -132,6 +141,17 @@ check_error()
 		echo "Test error at ${1}"
 		ret="${KSFT_FAIL}"
 	fi
+	if [ "${trtype}" = "rdma" ]; then
+		echo "=== rdma CM events ==="
+		dmesg | grep -iE "nvme nvme|RDMA CM|ADDR_ERROR|acquire device|resolve IP|REJECT|CONNECT_ERROR|UNREACHABLE|ROUTE_ERROR"
+		echo "=== ns1 rdma link ==="
+		ip netns exec "$ns1" rdma link show 2>/dev/null
+		echo "=== ns2 rdma link ==="
+		ip netns exec "$ns2" rdma link show 2>/dev/null
+		echo "=== ns2 ${rdma_type}2_1 gids ==="
+		ip netns exec "$ns2" bash -c "grep -H . /sys/class/infiniband/${rdma_type}2_1/ports/1/gids/*" 2>/dev/null |
+			grep -v "0000:0000:0000:0000:0000:0000:0000:0000"
+	fi
 	rm -rf ns1_"${1}".log ns2_"${1}".log
 	echo "${1} done"
 }
@@ -140,6 +160,8 @@ check_error()
 #shellcheck disable=SC2317,SC2329
 cleanup()
 {
+	local i
+
 	if ! ip netns exec "$ns2" bash <<- EOF
 		$(declare -f ns2_cleanup)
 		ns2_cleanup
@@ -168,7 +190,27 @@ cleanup()
 
 	#check_error "cleanup"
 
+	if [ "${trtype}" = "rdma" ]; then
+		for i in {1..4}; do
+			ip netns exec "$ns1" rdma link del "${rdma_type}1_$i" 2>/dev/null
+			ip netns exec "$ns2" rdma link del "${rdma_type}2_$i" 2>/dev/null
+		done
+		sleep 1
+	fi
+
 	mptcp_lib_ns_exit "$ns1" "$ns2"
+
+	if [ -n "${rdma_mode}" ]; then
+		for i in $(seq 1 50); do
+			if rdma system set netns "${rdma_mode}" >/dev/null 2>&1; then
+				rdma_mode=""
+				break
+			fi
+			sleep 0.1
+		done
+		[ -z "${rdma_mode}" ] ||
+			echo "warning: failed to restore RDMA netns mode to ${rdma_mode}" >&2
+	fi
 
 	#kill "$monitor_pid_ns1" 2>/dev/null
 	#wait "$monitor_pid_ns1" 2>/dev/null
@@ -219,6 +261,8 @@ quic_agent_ready()
 init()
 {
 	local tc_args="rate 1000mbit"
+	local old_mode
+	local new_mode
 	local backlog
 
 	if [ "${loss}" -eq 1 ]; then
@@ -228,6 +272,23 @@ init()
 	#cat /proc/lockdep_stats
 
 	dmesg -C
+
+	if [ "${trtype}" = "rdma" ]; then
+		old_mode=$(rdma system show 2>/dev/null |
+			   sed -n 's/.*netns \([^ ]*\).*/\1/p')
+		echo "rdma netns mode before: ${old_mode}"
+		ip netns list
+		if [ "${old_mode}" = "shared" ]; then
+			rdma system set netns exclusive
+			echo "rdma set netns exclusive rc=$?"
+			new_mode=$(rdma system show 2>/dev/null |
+				   sed -n 's/.*netns \([^ ]*\).*/\1/p')
+			echo "rdma netns mode after: ${new_mode}"
+			if [ "${new_mode}" = "exclusive" ]; then
+				rdma_mode="${old_mode}"
+			fi
+		fi
+	fi
 
 	mptcp_lib_ns_init ns1 ns2
 
@@ -261,6 +322,19 @@ init()
 		tc -n "$ns1" qdisc show dev ns1eth"$i"
 		tc -n "$ns2" qdisc show dev ns2eth"$i"
 	done
+
+	if [ "${trtype}" = "rdma" ]; then
+		echo 'module nvme_rdma +p' > /sys/kernel/debug/dynamic_debug/control 2>/dev/null
+		echo 'module rdma_cm +p' > /sys/kernel/debug/dynamic_debug/control 2>/dev/null
+		for i in {1..4}; do
+			ip netns exec "$ns1" rdma link add "${rdma_type}1_$i" \
+				type "${rdma_type}" netdev ns1eth"$i" ||
+				exit "${KSFT_FAIL}"
+			ip netns exec "$ns2" rdma link add "${rdma_type}2_$i" \
+				type "${rdma_type}" netdev ns2eth"$i" ||
+				exit "${KSFT_FAIL}"
+		done
+	fi
 
 	mptcp_lib_pm_nl_set_limits "${ns1}" 8 8
 
@@ -565,6 +639,9 @@ run_host()
 		if [ "${trtype}" = "quic" ]; then
 			extra+=(--host-iface="${bind_iface}")
 		fi
+	elif [ "${trtype}" = "rdma" ]; then
+		extra=(--tos="0x10")
+		echo "rdma netns mode at connect: $(rdma system show 2>/dev/null)"
 	fi
 
 	if [ -n "$tls" ]; then
@@ -617,7 +694,7 @@ run_host()
 		fi
 	done
 
-	if [[ ! "${trtype}" =~ ^(quic|mpquic)$ ]]; then
+	if [[ ! "${trtype}" =~ ^(quic|mpquic|rdma)$ ]]; then
 		sleep 1
 		if ! check_bindtodevice "${bind_iface}"; then
 			echo "FAIL: ${trtype} socket not bound to ${bind_iface}"
@@ -696,6 +773,8 @@ run_host()
 
 if [[ "${trtype}" =~ ^(quic|mpquic)$ ]]; then
 	mptcp_lib_check_tools nvme fio tlshd keyctl
+elif [ "${trtype}" = "rdma" ]; then
+	mptcp_lib_check_tools nvme fio
 else
 	mptcp_lib_check_tools nvme fio keyctl tlshd
 fi
@@ -713,6 +792,25 @@ if [[ "${trtype}" =~ ^(quic|mpquic)$ ]]; then
 	if ! grep -aq "conn timeout error" /usr/sbin/tlshd; then
 		echo "tlshd has no QUIC support; rebuild ktls-utils with HAVE_GNUTLS_QUIC"
 		exit "${KSFT_SKIP}"
+	fi
+fi
+
+if [ "${trtype}" = "rdma" ]; then
+	if ! command -v rdma >/dev/null 2>&1; then
+		echo "rdma tool not found"
+		exit "${KSFT_SKIP}"
+	fi
+	if ! modprobe nvmet-rdma 2>/dev/null; then
+		echo "nvmet RDMA transport unavailable; enable CONFIG_NVME_TARGET_RDMA"
+		exit "${KSFT_FAIL}"
+	fi
+	if ! modprobe nvme-rdma 2>/dev/null; then
+		echo "NVMe RDMA host transport unavailable; enable CONFIG_NVME_RDMA"
+		exit "${KSFT_FAIL}"
+	fi
+	if ! modprobe "rdma-link-${rdma_type}" 2>/dev/null; then
+		echo "${rdma_type} link type unavailable; enable CONFIG_RDMA_RXE or CONFIG_RDMA_SIW"
+		exit "${KSFT_FAIL}"
 	fi
 fi
 

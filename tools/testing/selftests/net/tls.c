@@ -3,10 +3,12 @@
 #define _GNU_SOURCE
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <error.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -14,8 +16,13 @@
 #include <linux/tls.h>
 #include <linux/tcp.h>
 #include <linux/socket.h>
+#include <linux/ipv6.h>
+#include <linux/sockios.h>
+
+#include <net/if.h>
 
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/types.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
@@ -4217,6 +4224,551 @@ out:
 		close(mptcp_fd);
 	if (mptcp_cfd >= 0)
 		close(mptcp_cfd);
+}
+
+#define TLS_RECORD_TYPE_ALERT		21
+#define TLS_RECORD_TYPE_DATA		23
+
+struct tls_hw_snap {
+	long tx_device;
+	long rx_device;
+	long decrypt_error;
+	long tx_packets;
+	long rx_packets;
+};
+
+static int tls_hw_sysfs_write(const char *path, const char *val)
+{
+	int fd, ret;
+
+	fd = open(path, O_WRONLY);
+	if (fd < 0)
+		return -1;
+	ret = write(fd, val, strlen(val));
+	close(fd);
+	return ret;
+}
+
+static int tls_hw_file_read(const char *path, char *buf, size_t len)
+{
+	int fd, n, total = 0;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -1;
+	while (total < len - 1) {
+		n = read(fd, buf + total, len - 1 - total);
+		if (n <= 0)
+			break;
+		total += n;
+	}
+	close(fd);
+	buf[total] = '\0';
+	return total;
+}
+
+static long tls_hw_dbg_counter(const char *buf, const char *key)
+{
+	const char *p = strstr(buf, key);
+
+	if (!p)
+		return -1;
+	return strtol(p + strlen(key), NULL, 10);
+}
+
+static void tls_hw_nsim_del(int id)
+{
+	char buf[32];
+
+	snprintf(buf, sizeof(buf), "%d", id);
+	tls_hw_sysfs_write("/sys/bus/netdevsim/del_device", buf);
+}
+
+static int tls_hw_nsim_new(char ifname[2][IFNAMSIZ])
+{
+	char path[128], buf[32];
+	int id, fd, ret, n, i;
+	struct dirent *ent;
+	DIR *dir;
+
+	for (id = 1; id < 65536; id++) {
+		fd = open("/sys/bus/netdevsim/new_device", O_WRONLY);
+		if (fd < 0)
+			return -1;
+		snprintf(buf, sizeof(buf), "%d 2", id);
+		ret = write(fd, buf, strlen(buf));
+		close(fd);
+		if (ret > 0)
+			break;
+		if (errno != EEXIST && errno != ENOSPC)
+			return -1;
+	}
+	if (id == 65536)
+		return -1;
+
+	for (i = 0; i < 500; i++) {
+		snprintf(path, sizeof(path),
+			 "/sys/bus/netdevsim/devices/netdevsim%d/net", id);
+		dir = opendir(path);
+		if (!dir) {
+			usleep(10000);
+			continue;
+		}
+		n = 0;
+		while ((ent = readdir(dir))) {
+			if (ent->d_name[0] == '.')
+				continue;
+			if (n < 2)
+				snprintf(ifname[n], IFNAMSIZ, "%.*s",
+					 IFNAMSIZ - 1, ent->d_name);
+			n++;
+		}
+		closedir(dir);
+		if (n == 2)
+			return id;
+		usleep(10000);
+	}
+
+	tls_hw_nsim_del(id);
+	return -1;
+}
+
+static void tls_hw_iface_cfg(struct __test_metadata *_metadata,
+			     const char *ifname, struct sockaddr *sa,
+			     int prefixlen)
+{
+	struct sockaddr_in *sin = (struct sockaddr_in *)sa;
+	struct in6_ifreq ifr6;
+	struct ifreq ifr;
+	int fd, ret;
+
+	fd = socket(sa->sa_family, SOCK_DGRAM, 0);
+	ASSERT_GE(fd, 0);
+
+	memset(&ifr, 0, sizeof(ifr));
+	snprintf(ifr.ifr_name, IFNAMSIZ, "%.*s", IFNAMSIZ - 1, ifname);
+
+	if (sa->sa_family == AF_INET) {
+		memcpy(&ifr.ifr_addr, sa, sizeof(*sin));
+		ret = ioctl(fd, SIOCSIFADDR, &ifr);
+		ASSERT_EQ(ret, 0);
+		memset(&ifr.ifr_addr, 0, sizeof(ifr.ifr_addr));
+		sin = (struct sockaddr_in *)&ifr.ifr_addr;
+		sin->sin_family = AF_INET;
+		sin->sin_addr.s_addr = htonl(~0U << (32 - prefixlen));
+		ret = ioctl(fd, SIOCSIFNETMASK, &ifr);
+		ASSERT_EQ(ret, 0);
+	} else {
+		memset(&ifr6, 0, sizeof(ifr6));
+		ifr6.ifr6_addr = ((struct sockaddr_in6 *)sa)->sin6_addr;
+		ifr6.ifr6_prefixlen = prefixlen;
+		ifr6.ifr6_ifindex = if_nametoindex(ifname);
+		ret = ioctl(fd, SIOCSIFADDR, &ifr6);
+		ASSERT_EQ(ret, 0);
+	}
+
+	ret = ioctl(fd, SIOCGIFFLAGS, &ifr);
+	ASSERT_EQ(ret, 0);
+	ifr.ifr_flags |= IFF_UP;
+	ret = ioctl(fd, SIOCSIFFLAGS, &ifr);
+	ASSERT_EQ(ret, 0);
+	close(fd);
+}
+
+static void tls_hw_sock_pair(struct __test_metadata *_metadata,
+			     struct sockaddr *cli_addr,
+			     struct sockaddr *srv_addr, socklen_t addrlen,
+			     int *fd, int *cfd, bool *notls)
+{
+	int sfd, ret;
+
+	*notls = false;
+
+	sfd = socket(srv_addr->sa_family, SOCK_STREAM, 0);
+	ASSERT_GE(sfd, 0);
+	ret = bind(sfd, srv_addr, addrlen);
+	ASSERT_EQ(ret, 0);
+	ret = listen(sfd, 10);
+	ASSERT_EQ(ret, 0);
+	ret = getsockname(sfd, srv_addr, &addrlen);
+	ASSERT_EQ(ret, 0);
+
+	*fd = socket(cli_addr->sa_family, SOCK_STREAM, 0);
+	ASSERT_GE(*fd, 0);
+	ret = bind(*fd, cli_addr, addrlen);
+	ASSERT_EQ(ret, 0);
+	ret = connect(*fd, srv_addr, addrlen);
+	ASSERT_EQ(ret, 0);
+
+	*cfd = accept(sfd, NULL, NULL);
+	ASSERT_GE(*cfd, 0);
+	close(sfd);
+
+	ret = setsockopt(*fd, IPPROTO_TCP, TCP_ULP, "tls", sizeof("tls"));
+	if (ret) {
+		ASSERT_TRUE(errno == ENOENT || errno == EOPNOTSUPP);
+		*notls = true;
+		return;
+	}
+	ret = setsockopt(*cfd, IPPROTO_TCP, TCP_ULP, "tls", sizeof("tls"));
+	ASSERT_EQ(ret, 0);
+}
+
+FIXTURE(tls_hw)
+{
+	int fd, cfd;
+	int nsim_id;
+	char dbg_tx[128];
+	char dbg_rx[128];
+};
+
+FIXTURE_VARIANT(tls_hw)
+{
+	uint16_t tls_version;
+	uint16_t cipher_type;
+	bool ipv6;
+};
+
+FIXTURE_VARIANT_ADD(tls_hw, 12_aes_gcm_128)
+{
+	.tls_version = TLS_1_2_VERSION,
+	.cipher_type = TLS_CIPHER_AES_GCM_128,
+};
+
+FIXTURE_VARIANT_ADD(tls_hw, 12_aes_gcm_256)
+{
+	.tls_version = TLS_1_2_VERSION,
+	.cipher_type = TLS_CIPHER_AES_GCM_256,
+};
+
+FIXTURE_VARIANT_ADD(tls_hw, 13_aes_gcm_128)
+{
+	.tls_version = TLS_1_3_VERSION,
+	.cipher_type = TLS_CIPHER_AES_GCM_128,
+};
+
+FIXTURE_VARIANT_ADD(tls_hw, 12_aes_gcm_128_ip6)
+{
+	.tls_version = TLS_1_2_VERSION,
+	.cipher_type = TLS_CIPHER_AES_GCM_128,
+	.ipv6 = true,
+};
+
+static void tls_hw_snap_read(FIXTURE_DATA(tls_hw) *self,
+			     struct tls_hw_snap *snap)
+{
+	char buf[8192];
+	long val;
+	FILE *f;
+
+	memset(snap, 0, sizeof(*snap));
+	snap->tx_packets = -1;
+	snap->rx_packets = -1;
+
+	f = fopen("/proc/net/tls_stat", "r");
+	if (f) {
+		while (fscanf(f, "%63s %ld", buf, &val) == 2) {
+			if (!strcmp(buf, "TlsTxDevice"))
+				snap->tx_device = val;
+			else if (!strcmp(buf, "TlsRxDevice"))
+				snap->rx_device = val;
+			else if (!strcmp(buf, "TlsDecryptError"))
+				snap->decrypt_error = val;
+		}
+		fclose(f);
+	}
+
+	if (self->dbg_tx[0] &&
+	    tls_hw_file_read(self->dbg_tx, buf, sizeof(buf)) > 0)
+		snap->tx_packets = tls_hw_dbg_counter(buf, "tx_packets=");
+	if (self->dbg_rx[0] &&
+	    tls_hw_file_read(self->dbg_rx, buf, sizeof(buf)) > 0)
+		snap->rx_packets = tls_hw_dbg_counter(buf, "rx_packets=");
+}
+
+static void tls_hw_snap_check(struct __test_metadata *_metadata,
+			      FIXTURE_DATA(tls_hw) *self,
+			      struct tls_hw_snap *before)
+{
+	struct tls_hw_snap after;
+
+	tls_hw_snap_read(self, &after);
+	EXPECT_EQ(after.decrypt_error, before->decrypt_error);
+	if (before->tx_packets >= 0)
+		EXPECT_GE(after.tx_packets - before->tx_packets, 1);
+	if (before->rx_packets >= 0)
+		EXPECT_GE(after.rx_packets - before->rx_packets, 1);
+}
+
+static void tls_hw_cleanup(FIXTURE_DATA(tls_hw) *self)
+{
+	if (self->fd >= 0) {
+		close(self->fd);
+		self->fd = -1;
+	}
+	if (self->cfd >= 0) {
+		close(self->cfd);
+		self->cfd = -1;
+	}
+	if (self->nsim_id >= 0) {
+		tls_hw_nsim_del(self->nsim_id);
+		self->nsim_id = -1;
+	}
+}
+
+FIXTURE_SETUP(tls_hw)
+{
+	char ifname[2][IFNAMSIZ], path[128], buf[32];
+	struct sockaddr *cli_addr, *srv_addr;
+	struct tls_crypto_info_keys tls12;
+	struct tls_hw_snap before, after;
+	struct sockaddr_in6 cli6, srv6;
+	struct sockaddr_in cli4, srv4;
+	int nsfd, ifidx[2], ret, i;
+	socklen_t addrlen;
+	bool notls;
+
+	self->fd = -1;
+	self->cfd = -1;
+	self->nsim_id = -1;
+
+	if (geteuid())
+		SKIP(return, "TLS hw offload test needs root");
+
+	if (variant->ipv6) {
+		ret = socket(AF_INET6, SOCK_DGRAM, 0);
+		if (ret < 0)
+			SKIP(return, "no IPv6 support");
+		close(ret);
+	}
+
+	if (unshare(CLONE_NEWNET))
+		SKIP(return, "cannot unshare netns");
+
+	if (access("/sys/bus/netdevsim/new_device", W_OK)) {
+		ret = system("modprobe netdevsim");
+		if (access("/sys/bus/netdevsim/new_device", W_OK))
+			SKIP(return, "no netdevsim support");
+	}
+
+	self->nsim_id = tls_hw_nsim_new(ifname);
+	if (self->nsim_id < 0)
+		SKIP(return, "cannot create netdevsim pair");
+
+	nsfd = open("/proc/self/ns/net", O_RDONLY);
+	ASSERT_GE(nsfd, 0);
+	for (i = 0; i < 2; i++) {
+		ifidx[i] = if_nametoindex(ifname[i]);
+		ASSERT_NE(ifidx[i], 0);
+	}
+	snprintf(buf, sizeof(buf), "%d:%d %d:%d", nsfd, ifidx[0], nsfd,
+		 ifidx[1]);
+	ret = tls_hw_sysfs_write("/sys/bus/netdevsim/link_device", buf);
+	close(nsfd);
+	ASSERT_GT(ret, 0);
+
+	if (variant->ipv6) {
+		memset(&cli6, 0, sizeof(cli6));
+		cli6.sin6_family = AF_INET6;
+		inet_pton(AF_INET6, "2001:db8::1", &cli6.sin6_addr);
+		memset(&srv6, 0, sizeof(srv6));
+		srv6.sin6_family = AF_INET6;
+		inet_pton(AF_INET6, "2001:db8::2", &srv6.sin6_addr);
+		cli_addr = (struct sockaddr *)&cli6;
+		srv_addr = (struct sockaddr *)&srv6;
+		addrlen = sizeof(cli6);
+	} else {
+		memset(&cli4, 0, sizeof(cli4));
+		cli4.sin_family = AF_INET;
+		inet_pton(AF_INET, "192.0.2.1", &cli4.sin_addr);
+		memset(&srv4, 0, sizeof(srv4));
+		srv4.sin_family = AF_INET;
+		inet_pton(AF_INET, "192.0.2.2", &srv4.sin_addr);
+		cli_addr = (struct sockaddr *)&cli4;
+		srv_addr = (struct sockaddr *)&srv4;
+		addrlen = sizeof(cli4);
+	}
+
+	for (i = 0; i < 2; i++) {
+		if (variant->ipv6) {
+			snprintf(path, sizeof(path),
+				 "/proc/sys/net/ipv6/conf/%s/accept_dad",
+				 ifname[i]);
+			tls_hw_sysfs_write(path, "0");
+		}
+		tls_hw_iface_cfg(_metadata, ifname[i],
+				 i ? srv_addr : cli_addr,
+				 variant->ipv6 ? 64 : 24);
+	}
+
+	for (i = 0; i < 2; i++) {
+		snprintf(path, sizeof(path), "/sys/class/net/%s/dev_port",
+			 ifname[i]);
+		if (tls_hw_file_read(path, buf, sizeof(buf)) <= 0)
+			continue;
+		snprintf(path, sizeof(path),
+			 "/sys/kernel/debug/netdevsim/netdevsim%d/ports/%d/tls",
+			 self->nsim_id, atoi(buf));
+		if (!access(path, R_OK))
+			strcpy(i ? self->dbg_rx : self->dbg_tx, path);
+	}
+
+	tls_hw_sock_pair(_metadata, cli_addr, srv_addr, addrlen,
+			 &self->fd, &self->cfd, &notls);
+	if (notls) {
+		tls_hw_cleanup(self);
+		SKIP(return, "no TLS support");
+	}
+
+	tls_crypto_info_init(variant->tls_version, variant->cipher_type,
+			     &tls12, 0);
+
+	tls_hw_snap_read(self, &before);
+	ret = setsockopt(self->fd, SOL_TLS, TLS_TX, &tls12, tls12.len);
+	ASSERT_EQ(ret, 0);
+	ret = setsockopt(self->cfd, SOL_TLS, TLS_RX, &tls12, tls12.len);
+	ASSERT_EQ(ret, 0);
+	tls_hw_snap_read(self, &after);
+
+	if (after.tx_device == before.tx_device ||
+	    after.rx_device == before.rx_device) {
+		tls_hw_cleanup(self);
+		SKIP(return, "no TLS device offload");
+	}
+}
+
+FIXTURE_TEARDOWN(tls_hw)
+{
+	tls_hw_cleanup(self);
+}
+
+TEST_F(tls_hw, send_small)
+{
+	char buf[512], rbuf[512];
+	struct tls_hw_snap snap;
+
+	memrnd(buf, sizeof(buf));
+	tls_hw_snap_read(self, &snap);
+
+	ASSERT_EQ(send(self->fd, buf, sizeof(buf), 0), sizeof(buf));
+	ASSERT_EQ(recv(self->cfd, rbuf, sizeof(rbuf), MSG_WAITALL),
+		  sizeof(rbuf));
+	EXPECT_EQ(memcmp(buf, rbuf, sizeof(buf)), 0);
+
+	tls_hw_snap_check(_metadata, self, &snap);
+}
+
+TEST_F(tls_hw, send_large)
+{
+	size_t len = 2097152, off = 0;
+	struct tls_hw_snap snap;
+	char *buf, *rbuf;
+	ssize_t n;
+
+	buf = malloc(len);
+	rbuf = malloc(len);
+	ASSERT_NE(buf, NULL);
+	ASSERT_NE(rbuf, NULL);
+	memrnd(buf, len);
+	tls_hw_snap_read(self, &snap);
+
+	while (off < len) {
+		n = send(self->fd, buf + off, len - off, 0);
+		ASSERT_GT(n, 0);
+		off += n;
+	}
+	n = recv(self->cfd, rbuf, len, MSG_WAITALL);
+	ASSERT_EQ(n, (ssize_t)len);
+	EXPECT_EQ(memcmp(buf, rbuf, len), 0);
+
+	tls_hw_snap_check(_metadata, self, &snap);
+	free(buf);
+	free(rbuf);
+}
+
+TEST_F(tls_hw, send_random)
+{
+	char buf[8192], rbuf[8192];
+	struct tls_hw_snap snap;
+	int i, len;
+
+	tls_hw_snap_read(self, &snap);
+	for (i = 0; i < 100; i++) {
+		len = rand() % sizeof(buf) + 1;
+		memrnd(buf, len);
+		ASSERT_EQ(send(self->fd, buf, len, 0), len);
+		ASSERT_EQ(recv(self->cfd, rbuf, len, MSG_WAITALL), len);
+		EXPECT_EQ(memcmp(buf, rbuf, len), 0);
+	}
+	tls_hw_snap_check(_metadata, self, &snap);
+}
+
+TEST_F(tls_hw, bidir)
+{
+	struct tls_crypto_info_keys tls12;
+	char buf[512], rbuf[512];
+	struct tls_hw_snap snap;
+	int ret;
+
+	tls_crypto_info_init(variant->tls_version, variant->cipher_type,
+			     &tls12, 0);
+	ret = setsockopt(self->fd, SOL_TLS, TLS_RX, &tls12, tls12.len);
+	ASSERT_EQ(ret, 0);
+	ret = setsockopt(self->cfd, SOL_TLS, TLS_TX, &tls12, tls12.len);
+	ASSERT_EQ(ret, 0);
+
+	memrnd(buf, sizeof(buf));
+	tls_hw_snap_read(self, &snap);
+
+	ASSERT_EQ(send(self->fd, buf, sizeof(buf), 0), sizeof(buf));
+	ASSERT_EQ(recv(self->cfd, rbuf, sizeof(rbuf), MSG_WAITALL),
+		  sizeof(rbuf));
+	EXPECT_EQ(memcmp(buf, rbuf, sizeof(buf)), 0);
+
+	memrnd(buf, sizeof(buf));
+	ASSERT_EQ(send(self->cfd, buf, sizeof(buf), 0), sizeof(buf));
+	ASSERT_EQ(recv(self->fd, rbuf, sizeof(rbuf), MSG_WAITALL),
+		  sizeof(rbuf));
+	EXPECT_EQ(memcmp(buf, rbuf, sizeof(buf)), 0);
+
+	tls_hw_snap_check(_metadata, self, &snap);
+}
+
+TEST_F(tls_hw, record_type)
+{
+	struct tls_hw_snap snap;
+	char buf[16], rbuf[16];
+
+	memrnd(buf, sizeof(buf));
+	tls_hw_snap_read(self, &snap);
+
+	ASSERT_EQ(send(self->fd, buf, sizeof(buf), 0), sizeof(buf));
+	ASSERT_EQ(recv(self->cfd, rbuf, sizeof(rbuf), MSG_WAITALL),
+		  sizeof(rbuf));
+	EXPECT_EQ(memcmp(buf, rbuf, sizeof(buf)), 0);
+
+	ASSERT_EQ(send(self->fd, "AAAA", 4, MSG_MORE), 4);
+	ASSERT_EQ(tls_send_cmsg(self->fd, TLS_RECORD_TYPE_HANDSHAKE,
+				"BBBB", 4, 0), 4);
+	ASSERT_EQ(tls_recv_cmsg(_metadata, self->cfd, TLS_RECORD_TYPE_DATA,
+				rbuf, 4, MSG_WAITALL), 4);
+	EXPECT_EQ(memcmp(rbuf, "AAAA", 4), 0);
+	ASSERT_EQ(tls_recv_cmsg(_metadata, self->cfd,
+				TLS_RECORD_TYPE_HANDSHAKE,
+				rbuf, 4, MSG_WAITALL), 4);
+	EXPECT_EQ(memcmp(rbuf, "BBBB", 4), 0);
+
+	ASSERT_EQ(send(self->fd, "CCCC", 4, MSG_MORE), 4);
+	ASSERT_EQ(tls_send_cmsg(self->fd, TLS_RECORD_TYPE_ALERT,
+				"DDDD", 4, 0), 4);
+	ASSERT_EQ(tls_recv_cmsg(_metadata, self->cfd, TLS_RECORD_TYPE_DATA,
+				rbuf, 4, MSG_WAITALL), 4);
+	EXPECT_EQ(memcmp(rbuf, "CCCC", 4), 0);
+	ASSERT_EQ(tls_recv_cmsg(_metadata, self->cfd, TLS_RECORD_TYPE_ALERT,
+				rbuf, 4, MSG_WAITALL), 4);
+	EXPECT_EQ(memcmp(rbuf, "DDDD", 4), 0);
+
+	tls_hw_snap_check(_metadata, self, &snap);
 }
 
 static void __attribute__((constructor)) fips_check(void) {

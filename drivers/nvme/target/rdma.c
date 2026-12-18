@@ -120,6 +120,7 @@ struct nvmet_rdma_port {
 	struct nvmet_port	*nport;
 	struct sockaddr_storage addr;
 	struct rdma_cm_id	*cm_id;
+	struct net		*net;
 	struct delayed_work	repair_work;
 };
 
@@ -1921,7 +1922,7 @@ static int nvmet_rdma_enable_port(struct nvmet_rdma_port *port)
 	struct rdma_cm_id *cm_id;
 	int ret;
 
-	cm_id = rdma_create_id(&init_net, nvmet_rdma_cm_handler, port,
+	cm_id = rdma_create_id(port->net, nvmet_rdma_cm_handler, port,
 			RDMA_PS_TCP, IB_QPT_RC);
 	if (IS_ERR(cm_id)) {
 		pr_err("CM ID creation failed\n");
@@ -1983,6 +1984,7 @@ static int nvmet_rdma_add_port(struct nvmet_port *nport)
 	nport->priv = port;
 	port->nport = nport;
 	INIT_DELAYED_WORK(&port->repair_work, nvmet_rdma_repair_port_work);
+	port->net = get_net(current->nsproxy->net_ns);
 
 	switch (nport->disc_addr.adrfam) {
 	case NVMF_ADDR_FAMILY_IP4:
@@ -2015,7 +2017,7 @@ static int nvmet_rdma_add_port(struct nvmet_port *nport)
 		nport->max_queue_size = NVME_RDMA_MAX_QUEUE_SIZE;
 	}
 
-	ret = inet_pton_with_scope(&init_net, af, nport->disc_addr.traddr,
+	ret = inet_pton_with_scope(port->net, af, nport->disc_addr.traddr,
 			nport->disc_addr.trsvcid, &port->addr);
 	if (ret) {
 		pr_err("malformed ip/port passed: %s:%s\n",
@@ -2034,6 +2036,7 @@ static int nvmet_rdma_add_port(struct nvmet_port *nport)
 	return 0;
 
 out_free_port:
+	put_net(port->net);
 	kfree(port);
 	return ret;
 }
@@ -2044,6 +2047,7 @@ static void nvmet_rdma_remove_port(struct nvmet_port *nport)
 
 	cancel_delayed_work_sync(&port->repair_work);
 	nvmet_rdma_disable_port(port);
+	put_net(port->net);
 	kfree(port);
 }
 
