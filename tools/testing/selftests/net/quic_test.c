@@ -337,12 +337,12 @@ static int getopt_fail(int sockfd, int name, void *val, socklen_t *len)
 
 static int getopt_connection_id(int sockfd, uint32_t active)
 {
-	struct quic_connection_id_info info = {};
+	struct quic_connection_id_info info = { .path_id = 0xff };
 	unsigned int optlen = sizeof(info);
 
 	if (getopt_pass(sockfd, QUIC_SOCKOPT_CONNECTION_ID, &info, &optlen))
 		return -1;
-	if (info.active != active) {
+	if (info.path_id || info.active != active) {
 		printf("%s: active %u\n", __func__, info.active);
 		return -1;
 	}
@@ -1414,7 +1414,7 @@ static int test_stream(int connectfd, int acceptfd)
 
 static int test_connection(int connectfd, int acceptfd)
 {
-	struct quic_connection_id_info info = {};
+	struct quic_connection_id_info info = { .path_id = 0xff };
 	struct sockaddr_storage sa;
 	unsigned int optlen;
 	uint32_t flags;
@@ -1422,6 +1422,11 @@ static int test_connection(int connectfd, int acceptfd)
 	int64_t sid;
 
 	printf("=> Connection Tests\n");
+
+	/* The path flag is valid only in QUIC_STREAM_INFO. */
+	if (send(connectfd, msg, sizeof(msg), MSG_DONTROUTE) != -1 ||
+	    errno != EINVAL)
+		return -1;
 
 	/* Connection ID */
 	optlen = sizeof(info);
