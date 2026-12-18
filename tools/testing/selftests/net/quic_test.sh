@@ -94,7 +94,6 @@ cleanup()
 	[ "$unload" = "1" -a -d /sys/module/quic ] && rmmod quic
 	ip link set $cveth mtu 1500
 	ip link set $sveth mtu 1500
-	rm -rf quic_test
 	host_destroy
 }
 
