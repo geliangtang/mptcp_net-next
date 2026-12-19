@@ -301,7 +301,8 @@ struct mptcp_data_frag {
 	u8 overhead;
 	u8 eor:1,
 	   splice:1,
-	   in_page_frag:1;	/* descriptor was carved from the page_frag */
+	   in_page_frag:1,	/* descriptor was carved from the page_frag */
+	   decrypted:1;
 	u16 already_sent;
 	struct page *page;
 	struct ubuf_info *ubuf;

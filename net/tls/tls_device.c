@@ -35,6 +35,7 @@
 #include <linux/netdevice.h>
 #include <net/dst.h>
 #include <net/inet_connection_sock.h>
+#include <net/mptcp.h>
 #include <net/tcp.h>
 #include <net/tls.h>
 #include <linux/skbuff_ref.h>
@@ -120,6 +121,15 @@ static void tls_device_queue_ctx_destruction(struct tls_context *ctx)
 		tls_device_free_ctx(ctx);
 }
 
+static struct sock *tls_dev_sk(struct sock *sk)
+{
+#if IS_REACHABLE(CONFIG_MPTCP)
+	if (sk->sk_protocol == IPPROTO_MPTCP)
+		return mptcp_tls_offload_sk(sk);
+#endif
+	return sk;
+}
+
 /* We assume that the socket is already connected */
 static struct net_device *get_netdev_for_sock(struct sock *sk)
 {
@@ -190,6 +200,13 @@ static void tls_tcp_clean_acked(struct sock *sk, u32 acked_seq)
 	spin_unlock_irqrestore(&ctx->lock, flags);
 }
 
+#if IS_REACHABLE(CONFIG_MPTCP)
+static void tls_mptcp_clean_acked(struct sock *ssk, u32 acked_seq)
+{
+	tls_tcp_clean_acked(mptcp_subflow_msk(ssk), acked_seq);
+}
+#endif
+
 /* At this point, there should be no references on this
  * socket and no in-flight SKBs associated with this
  * socket, so it is safe to free all the resources.
@@ -206,7 +223,6 @@ void tls_device_sk_destruct(struct sock *sk)
 			destroy_record(ctx->open_record);
 		delete_all_records(ctx);
 		crypto_free_aead(ctx->aead_send);
-		clean_acked_data_disable(tcp_sk(sk));
 	}
 
 	tls_device_queue_ctx_destruction(tls_ctx);
@@ -218,6 +234,7 @@ void tls_device_free_resources_tx(struct sock *sk)
 	struct tls_context *tls_ctx = tls_get_ctx(sk);
 
 	tls_free_partial_record(sk, tls_ctx);
+	clean_acked_data_disable(tcp_sk(tls_dev_sk(sk)));
 }
 
 void tls_offload_tx_resync_request(struct sock *sk, u32 got_seq, u32 exp_seq)
@@ -283,7 +300,7 @@ static int tls_push_record(struct sock *sk,
 			   int flags)
 {
 	struct tls_prot_info *prot = &ctx->prot_info;
-	struct tcp_sock *tp = tcp_sk(sk);
+	struct tcp_sock *tp = tcp_sk(tls_dev_sk(sk));
 	skb_frag_t *frag;
 	int i;
 
@@ -886,8 +903,8 @@ static void tls_device_core_ctrl_rx_resync(struct tls_context *tls_ctx,
 		memcpy(rcd_sn, tls_ctx->rx.rec_seq, prot->rec_seq_size);
 		tls_bigint_increment(rcd_sn, prot->rec_seq_size);
 
-		tls_device_resync_rx(tls_ctx, sk, tcp_sk(sk)->copied_seq,
-				     rcd_sn);
+		tls_device_resync_rx(tls_ctx, sk,
+				     tcp_sk(tls_dev_sk(sk))->copied_seq, rcd_sn);
 	}
 }
 
@@ -999,7 +1016,8 @@ int tls_device_decrypted(struct sock *sk, struct tls_context *tls_ctx)
 		is_encrypted = 0;
 	}
 
-	trace_tls_device_decrypted(sk, tcp_sk(sk)->copied_seq - rxm->full_len,
+	trace_tls_device_decrypted(sk,
+				   tcp_sk(tls_dev_sk(sk))->copied_seq - rxm->full_len,
 				   tls_ctx->rx.rec_seq, rxm->full_len,
 				   is_encrypted, is_decrypted);
 
@@ -1100,13 +1118,15 @@ int tls_set_device_offload(struct sock *sk)
 	ctx = tls_get_ctx(sk);
 	prot = &ctx->prot_info;
 
+#if IS_REACHABLE(CONFIG_MPTCP)
 	if (sk->sk_protocol == IPPROTO_MPTCP)
-		return -EOPNOTSUPP;
+		mptcp_tls_fallback(sk);
+#endif
 
 	if (ctx->priv_ctx_tx)
 		return -EEXIST;
 
-	netdev = get_netdev_for_sock(sk);
+	netdev = get_netdev_for_sock(tls_dev_sk(sk));
 	if (!netdev) {
 		pr_err_ratelimited("%s: netdev not found\n", __func__);
 		return -EINVAL;
@@ -1155,19 +1175,26 @@ int tls_set_device_offload(struct sock *sk)
 	if (rc)
 		goto free_offload_ctx;
 
-	start_marker_record->end_seq = tcp_sk(sk)->write_seq;
+	start_marker_record->end_seq = tcp_sk(tls_dev_sk(sk))->write_seq;
 	start_marker_record->len = 0;
 	start_marker_record->num_frags = 0;
 	list_add_tail(&start_marker_record->list, &offload_ctx->records_list);
 
-	clean_acked_data_enable(tcp_sk(sk), &tls_tcp_clean_acked);
+#if IS_REACHABLE(CONFIG_MPTCP)
+	if (sk->sk_protocol == IPPROTO_MPTCP)
+		clean_acked_data_enable(tcp_sk(tls_dev_sk(sk)),
+					&tls_mptcp_clean_acked);
+	else
+#endif
+		clean_acked_data_enable(tcp_sk(tls_dev_sk(sk)),
+					&tls_tcp_clean_acked);
 	ctx->push_pending_record = tls_device_push_pending_record;
 
 	/* TLS offload is greatly simplified if we don't send
 	 * SKBs where only part of the payload needs to be encrypted.
 	 * So mark the last skb in the write queue as end of record.
 	 */
-	tcp_write_collapse_fence(sk);
+	tcp_write_collapse_fence(tls_dev_sk(sk));
 
 	/* Avoid offloading if the device is down
 	 * We don't want to offload new flows after
@@ -1191,9 +1218,9 @@ int tls_set_device_offload(struct sock *sk)
 	ctx->priv_ctx_tx = offload_ctx;
 	rc = netdev->tlsdev_ops->tls_dev_add(netdev, sk, TLS_OFFLOAD_CTX_DIR_TX,
 					     &ctx->crypto_send.info,
-					     tcp_sk(sk)->write_seq);
+					     tcp_sk(tls_dev_sk(sk))->write_seq);
 	trace_tls_device_offload_set(sk, TLS_OFFLOAD_CTX_DIR_TX,
-				     tcp_sk(sk)->write_seq, rec_seq, rc);
+				     tcp_sk(tls_dev_sk(sk))->write_seq, rec_seq, rc);
 	if (rc)
 		goto release_lock;
 
@@ -1204,14 +1231,15 @@ int tls_set_device_offload(struct sock *sk)
 	 * will return true and the context might be accessed
 	 * by the netdev's xmit function.
 	 */
-	smp_store_release(&sk->sk_validate_xmit_skb, tls_validate_xmit_skb);
+	smp_store_release(&tls_dev_sk(sk)->sk_validate_xmit_skb,
+			  tls_validate_xmit_skb);
 	dev_put(netdev);
 
 	return 0;
 
 release_lock:
 	up_read(&device_offload_lock);
-	clean_acked_data_disable(tcp_sk(sk));
+	clean_acked_data_disable(tcp_sk(tls_dev_sk(sk)));
 	crypto_free_aead(offload_ctx->aead_send);
 free_offload_ctx:
 	kfree(offload_ctx);
@@ -1230,13 +1258,15 @@ int tls_set_device_offload_rx(struct sock *sk, struct tls_context *ctx)
 	struct net_device *netdev;
 	int rc = 0;
 
+#if IS_REACHABLE(CONFIG_MPTCP)
 	if (sk->sk_protocol == IPPROTO_MPTCP)
-		return -EOPNOTSUPP;
+		mptcp_tls_fallback(sk);
+#endif
 
 	if (ctx->crypto_recv.info.version != TLS_1_2_VERSION)
 		return -EOPNOTSUPP;
 
-	netdev = get_netdev_for_sock(sk);
+	netdev = get_netdev_for_sock(tls_dev_sk(sk));
 	if (!netdev) {
 		pr_err_ratelimited("%s: netdev not found\n", __func__);
 		return -EINVAL;
@@ -1280,10 +1310,11 @@ int tls_set_device_offload_rx(struct sock *sk, struct tls_context *ctx)
 
 	rc = netdev->tlsdev_ops->tls_dev_add(netdev, sk, TLS_OFFLOAD_CTX_DIR_RX,
 					     &ctx->crypto_recv.info,
-					     tcp_sk(sk)->copied_seq);
+					     tcp_sk(tls_dev_sk(sk))->copied_seq);
 	info = (void *)&ctx->crypto_recv.info;
 	trace_tls_device_offload_set(sk, TLS_OFFLOAD_CTX_DIR_RX,
-				     tcp_sk(sk)->copied_seq, info->rec_seq, rc);
+				     tcp_sk(tls_dev_sk(sk))->copied_seq,
+				     info->rec_seq, rc);
 	if (rc)
 		goto free_sw_resources;
 
@@ -1359,7 +1390,8 @@ static int tls_device_down(struct net_device *netdev)
 		/* Stop offloaded TX and switch to the fallback.
 		 * tls_is_skb_tx_device_offloaded will return false.
 		 */
-		WRITE_ONCE(ctx->sk->sk_validate_xmit_skb, tls_validate_xmit_skb_sw);
+		WRITE_ONCE(tls_dev_sk(ctx->sk)->sk_validate_xmit_skb,
+			   tls_validate_xmit_skb_sw);
 
 		/* Stop the RX and TX resync.
 		 * tls_dev_resync must not be called after tls_dev_del.

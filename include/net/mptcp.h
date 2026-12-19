@@ -264,6 +264,10 @@ int mptcp_bpf_strp_read_sock(struct strparser *strp, read_descriptor_t *desc,
 u32 mptcp_sk_copied_seq(struct sock *sk);
 
 struct sk_buff *mptcp_drain_pre_tls_data(struct sock *sk);
+
+struct sock *mptcp_tls_offload_sk(struct sock *sk);
+struct sock *mptcp_subflow_msk(struct sock *ssk);
+void mptcp_tls_fallback(struct sock *sk);
 #else
 
 static inline void mptcp_init(void)
@@ -367,6 +371,20 @@ static inline u32 mptcp_sk_copied_seq(struct sock *sk)
 static inline struct sk_buff *mptcp_drain_pre_tls_data(struct sock *sk)
 {
 	return NULL;
+}
+
+static inline struct sock *mptcp_tls_offload_sk(struct sock *sk)
+{
+	return sk;
+}
+
+static inline struct sock *mptcp_subflow_msk(struct sock *ssk)
+{
+	return ssk;
+}
+
+static inline void mptcp_tls_fallback(struct sock *sk)
+{
 }
 #endif /* CONFIG_MPTCP */
 

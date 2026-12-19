@@ -1915,6 +1915,7 @@ alloc_skb:
 	WRITE_ONCE(tp->write_seq, tp->write_seq + copy);
 	TCP_SKB_CB(skb)->end_seq += copy;
 	tcp_skb_pcount_set(skb, 0);
+	skb->decrypted = dfrag->decrypted;
 
 	/* old data mapped again: no fallback until acked with MPTCP opts */
 	if (unlikely(before64(data_seq, msk->snd_nxt))) {
@@ -2618,6 +2619,7 @@ static ssize_t mptcp_sendmsg_splice_iter(struct sock *sk, struct msghdr *msg,
 	dfrag->overhead = sizeof(*dfrag);
 	dfrag->page = pages[0];
 	dfrag->splice = 1;
+	dfrag->decrypted = !!(msg->msg_flags & MSG_SENDPAGE_DECRYPTED);
 	sk_mem_charge(sk, len + dfrag->overhead);
 	sk_wmem_queued_add(sk, len + dfrag->overhead);
 	WRITE_ONCE(msk->write_seq, msk->write_seq + len);
@@ -2651,7 +2653,7 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 	/* silently ignore everything else */
 	msg->msg_flags &= MSG_MORE | MSG_DONTWAIT | MSG_NOSIGNAL |
 			  MSG_FASTOPEN | MSG_EOR | MSG_ZEROCOPY |
-			  MSG_SPLICE_PAGES;
+			  MSG_SPLICE_PAGES | MSG_SENDPAGE_DECRYPTED;
 
 	mptcp_rps_record_subflows(msk);
 
@@ -2774,6 +2776,7 @@ static int mptcp_sendmsg_locked(struct sock *sk, struct msghdr *msg, size_t len)
 				goto wait_for_memory;
 			frag_truesize = dfrag->overhead;
 		}
+		dfrag->decrypted = !!(msg->msg_flags & MSG_SENDPAGE_DECRYPTED);
 
 		/* we do not bound vs wspace, to allow a single packet.
 		 * memory accounting will prevent execessive memory usage
@@ -6537,6 +6540,24 @@ u32 mptcp_sk_copied_seq(struct sock *sk)
 {
 	return READ_ONCE(mptcp_sk(sk)->copied_seq);
 }
+
+struct sock *mptcp_tls_offload_sk(struct sock *sk)
+{
+	return READ_ONCE(mptcp_sk(sk)->first);
+}
+EXPORT_SYMBOL_GPL(mptcp_tls_offload_sk);
+
+struct sock *mptcp_subflow_msk(struct sock *ssk)
+{
+	return mptcp_subflow_ctx(ssk)->conn;
+}
+EXPORT_SYMBOL_GPL(mptcp_subflow_msk);
+
+void mptcp_tls_fallback(struct sock *sk)
+{
+	__mptcp_try_fallback(mptcp_sk(sk), MPTCP_MIB_TLSFALLBACK);
+}
+EXPORT_SYMBOL_GPL(mptcp_tls_fallback);
 
 static bool mptcp_recv_ready(const struct sock *sk)
 {

@@ -7,10 +7,22 @@
 #include <linux/tcp.h>
 #include <net/ip.h>
 #include <net/ipv6.h>
+#include <net/mptcp.h>
 #include <net/tcp.h>
 #include <net/tls.h>
 
 #include "netdevsim.h"
+
+static struct sock *nsim_tls_sk(const struct sk_buff *skb)
+{
+	struct sock *sk = skb->sk;
+
+#if IS_REACHABLE(CONFIG_MPTCP)
+	if (sk && sk->sk_protocol == IPPROTO_TCP && sk_is_mptcp(sk))
+		return mptcp_subflow_msk(sk);
+#endif
+	return sk;
+}
 
 /* Emulated kTLS offload.  No crypto is performed: TX puts the record on the
  * wire as plaintext, so the RX side has to be offloaded on netdevsim as
@@ -151,7 +163,7 @@ static bool nsim_tls_rx_offloaded(struct netdevsim *ns,
  */
 static void nsim_tls_tx_zero_tags(struct sk_buff *skb)
 {
-	struct tls_context *ctx = tls_get_ctx(skb->sk);
+	struct tls_context *ctx = tls_get_ctx(nsim_tls_sk(skb));
 	const struct tcphdr *th = tcp_hdr(skb);
 	struct tls_offload_context_tx *tx_ctx;
 	u32 seq, end, tag_size;
@@ -199,7 +211,7 @@ static bool nsim_tls_tx(struct netdevsim *ns, struct sk_buff *skb)
 	 * decrypts it.
 	 */
 	if (!skb->decrypted || !tls_is_skb_tx_device_offloaded(skb) ||
-	    rcu_dereference_bh(tls_get_ctx(skb->sk)->netdev) != ns->netdev) {
+	    rcu_dereference_bh(tls_get_ctx(nsim_tls_sk(skb))->netdev) != ns->netdev) {
 		skb->decrypted = 0;
 		return false;
 	}

@@ -33,9 +33,19 @@
 #include <crypto/aead.h>
 #include <crypto/scatterwalk.h>
 #include <net/ip6_checksum.h>
+#include <net/mptcp.h>
 #include <linux/skbuff_ref.h>
 
 #include "tls.h"
+
+static struct sock *tls_fb_msk(struct sock *sk)
+{
+#if IS_REACHABLE(CONFIG_MPTCP)
+	if (sk->sk_protocol == IPPROTO_TCP && sk_is_mptcp(sk))
+		return mptcp_subflow_msk(sk);
+#endif
+	return sk;
+}
 
 static int tls_enc_record(struct aead_request *aead_req,
 			  struct crypto_aead *aead, char *aad,
@@ -363,15 +373,20 @@ free_nskb:
 static struct sk_buff *tls_sw_fallback(struct sock *sk, struct sk_buff *skb)
 {
 	int tcp_payload_offset = skb_tcp_all_headers(skb);
-	struct tls_context *tls_ctx = tls_get_ctx(sk);
-	struct tls_offload_context_tx *ctx = tls_offload_ctx_tx(tls_ctx);
-	int payload_len = skb->len - tcp_payload_offset;
 	struct scatterlist *sg_in, sg_out[3];
+	struct tls_offload_context_tx *ctx;
+	struct tls_context *tls_ctx;
 	struct sk_buff *nskb = NULL;
 	int sg_in_max_elements;
 	int resync_sgs = 0;
 	s32 sync_size = 0;
+	int payload_len;
 	u64 rcd_sn;
+
+	sk = tls_fb_msk(sk);
+	tls_ctx = tls_get_ctx(sk);
+	ctx = tls_offload_ctx_tx(tls_ctx);
+	payload_len = skb->len - tcp_payload_offset;
 
 	/* worst case is:
 	 * MAX_SKB_FRAGS in tls_record_info
@@ -414,6 +429,7 @@ struct sk_buff *tls_validate_xmit_skb(struct sock *sk,
 				      struct net_device *dev,
 				      struct sk_buff *skb)
 {
+	sk = tls_fb_msk(sk);
 	if (dev == rcu_dereference_bh(tls_get_ctx(sk)->netdev) ||
 	    netif_is_bond_master(dev))
 		return skb;
