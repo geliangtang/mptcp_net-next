@@ -11,6 +11,12 @@ iopolicy=${4:-"numa"} # round-robin, queue-depth
 loss=${5:-0}
 tls=${6:-""}
 rdma_type="${RDMA_TYPE:-rxe}"
+case "${trtype}" in
+rdma=*)
+	rdma_type="${trtype#rdma=}"
+	trtype="rdma"
+	;;
+esac
 rdma_mode=""
 nqn="nqn.2014-08.org.nvmexpress.${trtype}dev.$$.${RANDOM}"
 ns=1
@@ -37,7 +43,7 @@ Usage:
 	$(basename "$0") [adrfam] [trtype] [path] [iopolicy] [loss] [tls]
 
 	adrfam   Address family (ipv4|ipv6|v4map) - default: ipv4
-	trtype   Transport type (tcp|mptcp|rdma|quic|mpquic) - default: mptcp
+	trtype   Transport type (tcp|mptcp|rdma[=rxe|siw]|quic|mpquic) - default: mptcp
 	path     Number of NVMe multipath controllers (1-4) - default: 1
 	iopolicy I/O policy (numa|round-robin|queue-depth) - default: numa
 	loss     Enable packet loss (0|1) - default: 0
@@ -46,7 +52,8 @@ Usage:
 	quic and mpquic always use TLS; rdma has no TLS.
 	The tls option is ignored for these transports.
 	Set NVME_IO_QUEUES to override the default I/O queue count.
-	Set RDMA_TYPE to rxe (default) or siw for the rdma transport.
+	rdma=rxe or rdma=siw picks the soft RDMA driver (default rxe).
+	For bare rdma, the RDMA_TYPE env (rxe|siw) also selects it.
 
 EOF
 exit ${KSFT_FAIL}
@@ -75,7 +82,7 @@ validate_params()
 	fi
 
 	if [ "${trtype}" = "rdma" ] && [[ ! "${rdma_type}" =~ ^(rxe|siw)$ ]]; then
-		echo "Invalid RDMA_TYPE ${rdma_type}. Must be rxe or siw"
+		echo "Invalid rdma driver ${rdma_type}. Use rdma=rxe or rdma=siw"
 		usage
 	fi
 
@@ -140,17 +147,6 @@ check_error()
 	if dmesg | grep -E -q "starting error recovery|Buffer I/O error|fatal error occurred"; then
 		echo "Test error at ${1}"
 		ret="${KSFT_FAIL}"
-	fi
-	if [ "${trtype}" = "rdma" ]; then
-		echo "=== rdma CM events ==="
-		dmesg | grep -iE "nvme nvme|RDMA CM|ADDR_ERROR|acquire device|resolve IP|REJECT|CONNECT_ERROR|UNREACHABLE|ROUTE_ERROR"
-		echo "=== ns1 rdma link ==="
-		ip netns exec "$ns1" rdma link show 2>/dev/null
-		echo "=== ns2 rdma link ==="
-		ip netns exec "$ns2" rdma link show 2>/dev/null
-		echo "=== ns2 ${rdma_type}2_1 gids ==="
-		ip netns exec "$ns2" bash -c "grep -H . /sys/class/infiniband/${rdma_type}2_1/ports/1/gids/*" 2>/dev/null |
-			grep -v "0000:0000:0000:0000:0000:0000:0000:0000"
 	fi
 	rm -rf ns1_"${1}".log ns2_"${1}".log
 	echo "${1} done"
@@ -262,7 +258,6 @@ init()
 {
 	local tc_args="rate 1000mbit"
 	local old_mode
-	local new_mode
 	local backlog
 
 	if [ "${loss}" -eq 1 ]; then
@@ -276,17 +271,9 @@ init()
 	if [ "${trtype}" = "rdma" ]; then
 		old_mode=$(rdma system show 2>/dev/null |
 			   sed -n 's/.*netns \([^ ]*\).*/\1/p')
-		echo "rdma netns mode before: ${old_mode}"
-		ip netns list
-		if [ "${old_mode}" = "shared" ]; then
-			rdma system set netns exclusive
-			echo "rdma set netns exclusive rc=$?"
-			new_mode=$(rdma system show 2>/dev/null |
-				   sed -n 's/.*netns \([^ ]*\).*/\1/p')
-			echo "rdma netns mode after: ${new_mode}"
-			if [ "${new_mode}" = "exclusive" ]; then
-				rdma_mode="${old_mode}"
-			fi
+		if [ "${old_mode}" = "shared" ] &&
+		   rdma system set netns exclusive >/dev/null 2>&1; then
+			rdma_mode="${old_mode}"
 		fi
 	fi
 
@@ -316,16 +303,16 @@ init()
 					dev ns2eth"$i" metric 10"$i"
 
 		# Add tc qdisc to both namespaces for bandwidth limiting
-		tc -n "$ns1" qdisc add dev ns1eth"$i" root netem $tc_args
-		tc -n "$ns2" qdisc add dev ns2eth"$i" root netem $tc_args
+		if [ "${trtype}" != "rdma" ]; then
+			tc -n "$ns1" qdisc add dev ns1eth"$i" root netem $tc_args
+			tc -n "$ns2" qdisc add dev ns2eth"$i" root netem $tc_args
 
-		tc -n "$ns1" qdisc show dev ns1eth"$i"
-		tc -n "$ns2" qdisc show dev ns2eth"$i"
+			tc -n "$ns1" qdisc show dev ns1eth"$i"
+			tc -n "$ns2" qdisc show dev ns2eth"$i"
+		fi
 	done
 
 	if [ "${trtype}" = "rdma" ]; then
-		echo 'module nvme_rdma +p' > /sys/kernel/debug/dynamic_debug/control 2>/dev/null
-		echo 'module rdma_cm +p' > /sys/kernel/debug/dynamic_debug/control 2>/dev/null
 		for i in {1..4}; do
 			ip netns exec "$ns1" rdma link add "${rdma_type}1_$i" \
 				type "${rdma_type}" netdev ns1eth"$i" ||
@@ -641,7 +628,6 @@ run_host()
 		fi
 	elif [ "${trtype}" = "rdma" ]; then
 		extra=(--tos="0x10")
-		echo "rdma netns mode at connect: $(rdma system show 2>/dev/null)"
 	fi
 
 	if [ -n "$tls" ]; then

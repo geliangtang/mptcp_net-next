@@ -103,6 +103,7 @@ struct nvmet_rdma_queue {
 	struct nvmet_rdma_cmd	*cmds;
 
 	struct work_struct	release_work;
+	struct work_struct	established_work;
 	struct list_head	rsp_wait_list;
 	struct list_head	rsp_wr_wait_list;
 	spinlock_t		rsp_wr_wait_lock;
@@ -1392,6 +1393,7 @@ static void nvmet_rdma_free_queue(struct nvmet_rdma_queue *queue)
 {
 	pr_debug("freeing queue %d\n", queue->idx);
 
+	cancel_work_sync(&queue->established_work);
 	nvmet_sq_destroy(&queue->nvme_sq);
 	nvmet_cq_put(&queue->nvme_cq);
 
@@ -1415,6 +1417,28 @@ static void nvmet_rdma_release_queue_work(struct work_struct *w)
 	nvmet_rdma_free_queue(queue);
 
 	kref_put(&dev->ref, nvmet_rdma_free_dev);
+}
+
+static void nvmet_rdma_established_work(struct work_struct *w)
+{
+	struct nvmet_rdma_queue *queue =
+		container_of(w, struct nvmet_rdma_queue, established_work);
+	unsigned long flags;
+
+	spin_lock_irqsave(&queue->state_lock, flags);
+	while (queue->state == NVMET_RDMA_Q_LIVE &&
+	       !list_empty(&queue->rsp_wait_list)) {
+		struct nvmet_rdma_rsp *cmd;
+
+		cmd = list_first_entry(&queue->rsp_wait_list,
+					struct nvmet_rdma_rsp, wait_list);
+		list_del(&cmd->wait_list);
+
+		spin_unlock_irqrestore(&queue->state_lock, flags);
+		nvmet_rdma_handle_command(queue, cmd);
+		spin_lock_irqsave(&queue->state_lock, flags);
+	}
+	spin_unlock_irqrestore(&queue->state_lock, flags);
 }
 
 static int
@@ -1493,6 +1517,7 @@ nvmet_rdma_alloc_queue(struct nvmet_rdma_device *ndev,
 	 * inside a CM callback would trigger a deadlock. (great API design..)
 	 */
 	INIT_WORK(&queue->release_work, nvmet_rdma_release_queue_work);
+	INIT_WORK(&queue->established_work, nvmet_rdma_established_work);
 	queue->dev = ndev;
 	queue->cm_id = cm_id;
 	queue->port = port->nport;
@@ -1680,18 +1705,7 @@ static void nvmet_rdma_queue_established(struct nvmet_rdma_queue *queue)
 		goto out_unlock;
 	}
 	queue->state = NVMET_RDMA_Q_LIVE;
-
-	while (!list_empty(&queue->rsp_wait_list)) {
-		struct nvmet_rdma_rsp *cmd;
-
-		cmd = list_first_entry(&queue->rsp_wait_list,
-					struct nvmet_rdma_rsp, wait_list);
-		list_del(&cmd->wait_list);
-
-		spin_unlock_irqrestore(&queue->state_lock, flags);
-		nvmet_rdma_handle_command(queue, cmd);
-		spin_lock_irqsave(&queue->state_lock, flags);
-	}
+	queue_work(nvmet_wq, &queue->established_work);
 
 out_unlock:
 	spin_unlock_irqrestore(&queue->state_lock, flags);
@@ -1707,6 +1721,7 @@ static void __nvmet_rdma_queue_disconnect(struct nvmet_rdma_queue *queue)
 	spin_lock_irqsave(&queue->state_lock, flags);
 	switch (queue->state) {
 	case NVMET_RDMA_Q_CONNECTING:
+	case NVMET_RDMA_Q_LIVE:
 		while (!list_empty(&queue->rsp_wait_list)) {
 			struct nvmet_rdma_rsp *rsp;
 
@@ -1716,8 +1731,6 @@ static void __nvmet_rdma_queue_disconnect(struct nvmet_rdma_queue *queue)
 			list_del(&rsp->wait_list);
 			nvmet_rdma_put_rsp(rsp);
 		}
-		fallthrough;
-	case NVMET_RDMA_Q_LIVE:
 		live = queue->state == NVMET_RDMA_Q_LIVE;
 		queue->state = NVMET_RDMA_Q_DISCONNECTING;
 		disconnect = true;
